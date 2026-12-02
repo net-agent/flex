@@ -7,7 +7,6 @@ import (
 
 	"github.com/net-agent/flex/v4/internal/idpool"
 	"github.com/net-agent/flex/v4/internal/pending"
-	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
 )
 
@@ -115,24 +114,4 @@ func (p *Pinger) handleAckFrame(f *wire.Frame) error {
 		_ = p.pending.Complete(port, struct{}{}, nil)
 	}
 	return nil
-}
-
-// handleCmdPingDomain is the legacy packet.Buffer adapter.
-func (p *Pinger) handleCmdPingDomain(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = p.handlePingFrame(f)
-	f.Release()
-}
-
-// handleAckPingDomain is the legacy packet.Buffer adapter.
-func (p *Pinger) handleAckPingDomain(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = p.handleAckFrame(f)
-	f.Release()
 }

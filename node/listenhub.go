@@ -169,16 +169,6 @@ func (hub *ListenHub) handleOpenFrame(f *wire.Frame) error {
 	return nil
 }
 
-// handleCmdOpenStream is the legacy packet.Buffer adapter.
-func (hub *ListenHub) handleCmdOpenStream(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = hub.handleOpenFrame(f)
-	f.Release()
-}
-
 // Listener 实现 net.Listener 协议
 type Listener struct {
 	port    uint16

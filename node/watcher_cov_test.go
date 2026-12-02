@@ -120,7 +120,7 @@ func TestWatcherPendingRemovedWhileWaiting(t *testing.T) {
 	assert.Equal(t, int64(1), n.Inspect().Failures.WatchFailed)
 }
 
-func TestWatcherLegacyAdapters(t *testing.T) {
+func TestWatcherFrames(t *testing.T) {
 	n := New(nil)
 	defer n.Close()
 	w := &n.watcher
@@ -129,15 +129,19 @@ func TestWatcherLegacyAdapters(t *testing.T) {
 		ch, err := w.pending.Register(7)
 		require.NoError(t, err)
 
-		pbuf := packet.NewBufferWithCmd(packet.AckSubscribePresence)
-		pbuf.SetSrc(packet.SwitcherIP, 0)
-		pbuf.SetDist(1, 7)
-		require.NoError(t, pbuf.SetPayload((&packet.SubscribeACK{
+		payload := (&packet.SubscribeACK{
 			OK:     true,
 			States: []packet.PresenceState{{Domain: "a", Online: true, IP: 9}},
-		}).Encode()))
-		w.handleAckSubscribePresence(pbuf)
-		packet.PutBuffer(pbuf)
+		}).Encode()
+		f, err := wire.NewControl(
+			wire.AckSubscribePresence,
+			wire.SwitcherAddr,
+			wire.Addr{IP: 1, Port: 7},
+			payload,
+		)
+		require.NoError(t, err)
+		require.NoError(t, w.handleAckFrame(f))
+		f.Release()
 
 		res := <-ch
 		require.NoError(t, res.Err)
@@ -150,12 +154,15 @@ func TestWatcherLegacyAdapters(t *testing.T) {
 		ch, err := w.pending.Register(8)
 		require.NoError(t, err)
 
-		pbuf := packet.NewBufferWithCmd(packet.AckSubscribePresence)
-		pbuf.SetSrc(packet.SwitcherIP, 0)
-		pbuf.SetDist(1, 8)
-		require.NoError(t, pbuf.SetPayload((&packet.SubscribeACK{Error: "denied"}).Encode()))
-		w.handleAckSubscribePresence(pbuf)
-		packet.PutBuffer(pbuf)
+		f, err := wire.NewControl(
+			wire.AckSubscribePresence,
+			wire.SwitcherAddr,
+			wire.Addr{IP: 1, Port: 8},
+			(&packet.SubscribeACK{Error: "denied"}).Encode(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, w.handleAckFrame(f))
+		f.Release()
 
 		res := <-ch
 		assert.EqualError(t, res.Err, "denied")
@@ -167,12 +174,15 @@ func TestWatcherLegacyAdapters(t *testing.T) {
 		w.SetHandler(func(ev packet.PresenceEvent) { events <- ev })
 
 		ev := packet.PresenceEvent{Seq: 1, Version: 1, Domain: "notify-target", Online: true, IP: 11}
-		pbuf := packet.NewBufferWithCmd(packet.CmdNotifyPresence)
-		pbuf.SetSrc(packet.SwitcherIP, 0)
-		pbuf.SetDist(1, 0)
-		require.NoError(t, pbuf.SetPayload(ev.Encode()))
-		w.handleCmdNotifyPresence(pbuf)
-		packet.PutBuffer(pbuf)
+		f, err := wire.NewControl(
+			wire.CmdNotifyPresence,
+			wire.SwitcherAddr,
+			wire.Addr{IP: 1},
+			ev.Encode(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, w.handleNotifyFrame(f))
+		f.Release()
 
 		select {
 		case got := <-events:
@@ -185,15 +195,6 @@ func TestWatcherLegacyAdapters(t *testing.T) {
 		st, ok := w.view.get("notify-target")
 		assert.True(t, ok)
 		assert.Equal(t, uint64(1), st.Version)
-	})
-
-	t.Run("unknown command is ignored by both adapters", func(t *testing.T) {
-		bad := packet.NewBufferWithCmd(0x7E)
-		w.handleAckSubscribePresence(bad)
-		w.handleCmdNotifyPresence(bad)
-		packet.PutBuffer(bad)
-
-		assert.Equal(t, 0, w.pending.Len())
 	})
 }
 

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
-	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/stream"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -253,55 +252,6 @@ func (hub *StreamHub) handleCloseAck(f *wire.Frame) error {
 	}
 	c.HandleCloseAck(f)
 	return nil
-}
-
-func (hub *StreamHub) handleCmdPushStreamData(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data: stream not found, possibly closed", "sid", pbuf.SIDStr())
-		}
-		packet.PutBuffer(pbuf)
-		return
-	}
-
-	c.HandleCmdPushStreamData(pbuf)
-}
-
-// 处理数据包已送达的消息
-func (hub *StreamHub) handleAckPushStreamData(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data ack: stream not found, possibly closed", "sid", pbuf.SIDStr())
-		}
-		return
-	}
-	c.HandleAckPushStreamData(pbuf)
-}
-
-func (hub *StreamHub) handleCmdCloseStream(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		// Stream already detached — still reply CloseAck so remote doesn't hang
-		if hub.host != nil {
-			ack := packet.NewBufferWithCmd(packet.AckCloseStream)
-			ack.SetSrc(pbuf.DistIP(), pbuf.DistPort())
-			ack.SetDist(pbuf.SrcIP(), pbuf.SrcPort())
-			_ = hub.host.WriteBuffer(ack)
-			packet.PutBuffer(ack)
-		}
-		return
-	}
-	c.HandleCmdCloseStream(pbuf)
-}
-
-func (hub *StreamHub) handleAckCloseStream(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		return
-	}
-	c.HandleAckCloseStream(pbuf)
 }
 
 // recordClosedState 在滞留期届满时将流状态写入 closedStates 环形历史。

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
-	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/stream"
 	"github.com/stretchr/testify/assert"
 )
@@ -59,16 +58,6 @@ func TestGetStreamBySID(t *testing.T) {
 
 	_, loaded = hub.streams.Load(uint64(200))
 	assert.False(t, loaded, "detachStream should delete entry")
-}
-
-func TestHandleErr_SIDNotFound(t *testing.T) {
-	d := &StreamHub{}
-	pbuf := packet.NewBufferWithCmd(0)
-
-	d.handleCmdPushStreamData(pbuf)
-	d.handleAckPushStreamData(pbuf)
-	d.handleCmdCloseStream(pbuf)
-	d.handleAckCloseStream(pbuf)
 }
 
 func TestStreamList(t *testing.T) {

@@ -201,15 +201,6 @@ func (d *Dialer) handleAckOpenStreamFrame(f *wire.Frame) error {
 	return nil
 }
 
-// handleAckOpenStream is the legacy packet.Buffer adapter.
-func (d *Dialer) handleAckOpenStream(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = d.handleAckOpenStreamFrame(f)
-}
-
 // parseAddress 对字符串地址进行解析
 func parseAddress(addr string) (isDomain bool, domain string, ip uint16, port uint16, err error) {
 	h, p, err := net.SplitHostPort(addr)

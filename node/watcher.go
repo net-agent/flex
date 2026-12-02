@@ -160,26 +160,6 @@ func (w *Watcher) handleNotifyFrame(f *wire.Frame) error {
 	return nil
 }
 
-// handleAckSubscribePresence is the legacy packet.Buffer adapter.
-func (w *Watcher) handleAckSubscribePresence(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = w.handleAckFrame(f)
-	f.Release()
-}
-
-// handleCmdNotifyPresence is the legacy packet.Buffer adapter.
-func (w *Watcher) handleCmdNotifyPresence(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = w.handleNotifyFrame(f)
-	f.Release()
-}
-
 // resync 对指定域名发起一次 Watch 重同步（异步、按域名去重）。
 // TCP 有序可靠的承载下缺口理论上不应出现，此为自愈兜底。
 func (w *Watcher) resync(domain string) {

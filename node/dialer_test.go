@@ -14,7 +14,9 @@ import (
 	"github.com/net-agent/flex/v4/internal/idpool"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/packet"
+	"github.com/net-agent/flex/v4/wire"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func runEchoForListener(l net.Listener) {
@@ -241,21 +243,56 @@ func TestDialRemoteDomain(t *testing.T) {
 
 func TestHandleAckOpen(t *testing.T) {
 	n := New(nil)
-	port := uint16(1234)
-	pbuf := packet.NewBufferWithCmd(packet.AckOpenStream)
-	pbuf.SetDistPort(port)
+	defer n.Close()
+	n.SetDetachRetention(0)
+	n.SetDomain("test1")
+	n.SetIP(1)
 
-	// branch: not found error
-	n.dialer.handleAckOpenStream(pbuf)
+	// branch: unsolicited ack (no pending request) is reclaimed immediately
+	src, dst := wire.Addr{IP: 2, Port: 100}, wire.Addr{IP: 1, Port: 1000}
+	f, err := wire.NewControl(wire.AckOpenStream, src, dst, nil)
+	require.NoError(t, err)
+	sid := f.SID().Uint64()
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	_, err = n.streamHub.getStream(sid)
+	assert.ErrorIs(t, err, errStreamNotFound, "late ack must not leave an orphan stream")
+
 	// branch: ok
-	n.dialer.handleAckOpenStream(pbuf)
+	ch, err := n.dialer.pending.Register(dst.Port)
+	require.NoError(t, err)
+	f, err = wire.NewControl(wire.AckOpenStream, src, dst, nil)
+	require.NoError(t, err)
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	res := <-ch
+	require.NoError(t, res.Err)
+	require.NotNil(t, res.Val)
+	_, err = n.streamHub.getStream(sid)
+	require.NoError(t, err, "accepted ack must attach the stream")
 
-	// branch: attach stream failed（上一个branch中，sid已经被登记）
-	n.dialer.handleAckOpenStream(pbuf)
+	// branch: duplicate SID -> attach fails
+	ch, err = n.dialer.pending.Register(dst.Port)
+	require.NoError(t, err)
+	f, err = wire.NewControl(wire.AckOpenStream, src, dst, nil)
+	require.NoError(t, err)
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	res = <-ch
+	assert.ErrorIs(t, res.Err, ErrSidIsAttached)
 
-	// branch: ackmessage
-	pbuf.Payload = []byte{1, 2, 3}
-	n.dialer.handleAckOpenStream(pbuf)
+	// branch: duplicate SID without a waiter -> attach error is dropped
+	f, err = wire.NewControl(wire.AckOpenStream, src, dst, nil)
+	require.NoError(t, err)
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	assert.Equal(t, 0, n.dialer.pending.Len())
+
+	// branch: rejected ack
+	src2, dst2 := wire.Addr{IP: 2, Port: 101}, wire.Addr{IP: 1, Port: 1001}
+	ch, err = n.dialer.pending.Register(dst2.Port)
+	require.NoError(t, err)
+	f, err = wire.NewControl(wire.AckOpenStream, src2, dst2, []byte("denied"))
+	require.NoError(t, err)
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	res = <-ch
+	assert.EqualError(t, res.Err, "denied")
 }
 
 func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
@@ -263,16 +300,20 @@ func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
 	n.SetDetachRetention(0)
 	n.SetDomain("test1")
 	n.SetIP(1)
+	defer n.Close()
 
-	pbuf := packet.NewBufferWithCmd(packet.AckOpenStream)
-	pbuf.SetDist(1, 1000) // evKey = DistPort = 1000 (not registered)
-	pbuf.SetSrc(2, 80)
 	ack := packet.OpenStreamACK{OK: true, WindowSize: 1024}
-	pbuf.SetPayload(ack.Encode())
+	f, err := wire.NewControl(
+		wire.AckOpenStream,
+		wire.Addr{IP: 2, Port: 80},
+		wire.Addr{IP: 1, Port: 1000}, // evKey = Dst.Port = 1000 (not registered)
+		ack.Encode(),
+	)
+	require.NoError(t, err)
+	sid := f.SID().Uint64()
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
 
-	n.dialer.handleAckOpenStream(pbuf)
-
-	_, err := n.streamHub.getStream(pbuf.SID())
+	_, err = n.streamHub.getStream(sid)
 	assert.Equal(t, errStreamNotFound, err, "late ack should not leave an attached orphan stream")
 }
 
