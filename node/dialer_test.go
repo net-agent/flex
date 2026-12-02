@@ -293,6 +293,12 @@ func TestHandleAckOpen(t *testing.T) {
 	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
 	res = <-ch
 	assert.EqualError(t, res.Err, "denied")
+
+	// branch: rejected ack without a waiter -> the error is logged and dropped
+	f, err = wire.NewControl(wire.AckOpenStream, wire.Addr{IP: 2, Port: 102}, wire.Addr{IP: 1, Port: 1002}, []byte("denied"))
+	require.NoError(t, err)
+	require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	assert.Equal(t, 0, n.dialer.pending.Len())
 }
 
 func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
@@ -317,62 +323,57 @@ func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
 	assert.Equal(t, errStreamNotFound, err, "late ack should not leave an attached orphan stream")
 }
 
-func TestDialBufErr_portmAndRepsonse(t *testing.T) {
+func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
 	portm, err := idpool.New(1, 2)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 
 	c1, _ := net.Pipe()
 	pc := packet.NewWithConn(c1)
 	pc.SetWriteTimeout(time.Millisecond * 100)
 	n := New(pc)
+	defer n.Close()
 
 	d1 := &Dialer{}
 	d1.init(n, portm)
 
-	// d1.SetDialTimeout(time.Millisecond * 200)
+	// Pre-register the first port so the pending registration fails.
+	_, err = d1.pending.Register(1)
+	require.NoError(t, err)
 
-	// 测试用例：提前把response设置好，触发local port used错误
-	// d1.responses.Store(uint16(1), nil)
-	d1.pending.Register(uint16(1))
-	pbuf := packet.NewBuffer()
-	_, err = d1.dialPbuf(pbuf)
+	_, err = d1.dialPayload(0, wire.Addr{IP: 0}, nil, "")
 	assert.Equal(t, pending.ErrAlreadyRegistered, err)
 
-	// 测试用例：提前把free port申请完，触发无可用端口错误
+	// Exhaust the pool: allocation must fail before sending.
 	for {
-		_, err = portm.Allocate()
-		if err != nil {
+		if _, err = portm.Allocate(); err != nil {
 			break
 		}
 	}
-	_, err = d1.dialPbuf(pbuf)
-	assert.NotNil(t, err)
-
+	_, err = d1.dialPayload(0, wire.Addr{IP: 0}, nil, "")
+	assert.ErrorIs(t, err, idpool.ErrPoolExhausted)
 }
 
-func TestDialBuffErr_timeoutAndWriteFailed(t *testing.T) {
+func TestDialPayloadTimeoutAndWriteFailed(t *testing.T) {
 	portm, err := idpool.New(1, 20)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 
 	c1, _ := net.Pipe()
 	pc := packet.NewWithConn(c1)
 	pc.SetWriteTimeout(time.Millisecond * 100)
 	n := New(pc)
+	defer n.Close()
 
 	d1 := &Dialer{}
 	d1.init(n, portm)
-
-	// 测试用例：正常发送，触发timeout（因为对端不会有应答）
-	// portm(1)
-	pbuf := packet.NewBuffer()
-	pbuf.SetDistIP(0) // 默认0，会进入本地循环，触发timeout
 	d1.SetDialTimeout(time.Millisecond * 100)
-	_, err = d1.dialPbuf(pbuf)
-	assert.Equal(t, ErrWaitResponseTimeout, err)
 
-	// 测试用例：关闭pipe，触发write错误
-	// portm(2)
-	pbuf.SetDistIP(1) // 会通过pipe发送，触发writetimeout
-	_, err = d1.dialPbuf(pbuf)
+	// dst IP 0 routes locally; no dispatcher is running, so the request is
+	// dropped and the dial waits until its timeout.
+	_, err = d1.dialPayload(0, wire.Addr{IP: 0}, nil, "")
+	assert.ErrorIs(t, err, ErrWaitResponseTimeout)
+
+	// dst IP 1 goes through the link; the pipe peer never reads, so the write
+	// times out.
+	_, err = d1.dialPayload(0, wire.Addr{IP: 1}, nil, "")
 	assert.ErrorIs(t, err, ErrWriteDialPbufFailed)
 }

@@ -630,7 +630,7 @@ func (s *Session) Serve() error {
 			continue
 		}
 
-		node, err := newNodeWithLink(lnk, conn, 1000, 0xFFFF, DefaultHeartbeatInterval)
+		node, err := newNodeWithLink(lnk, 1000, 0xFFFF, DefaultHeartbeatInterval)
 		if err != nil {
 			conn.Close()
 			s.logger.Warn("create node failed", "error", err)

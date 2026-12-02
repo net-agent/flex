@@ -128,21 +128,6 @@ func (d *Dialer) dialPayload(srcIP uint16, dst wire.Addr, payload []byte, remote
 	}
 }
 
-// dialPbuf is the legacy packet.Buffer entry point kept for tests and source
-// compatibility. Payload ownership stays with the caller.
-func (d *Dialer) dialPbuf(pbuf *packet.Buffer) (*stream.Stream, error) {
-	remoteDomain := packet.DecodeOpenStreamRequest(pbuf.Payload).Domain
-	if remoteDomain == "" {
-		distIP := pbuf.DistIP()
-		if distIP == d.host.ip {
-			remoteDomain = d.host.domain
-		} else {
-			remoteDomain = fmt.Sprintf("%v", distIP)
-		}
-	}
-	return d.dialPayload(d.host.GetIP(), wire.Addr{IP: pbuf.DistIP(), Port: pbuf.DistPort()}, pbuf.Payload, remoteDomain)
-}
-
 // negotiateWindow 钳制对端应答的窗口值。
 func (d *Dialer) negotiateWindow(raw uint32) int32 {
 	local := d.host.effectiveWindowSize()

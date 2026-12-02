@@ -1,7 +1,6 @@
 package node
 
 import (
-	"fmt"
 	"sync"
 
 	"github.com/net-agent/flex/v4/packet"
@@ -93,16 +92,6 @@ func (d *Dispatcher) isRunning() bool {
 	d.chanMut.RLock()
 	defer d.chanMut.RUnlock()
 	return d.running
-}
-
-// dispatch converts a legacy packet.Buffer and routes it. The buffer is not
-// consumed; its payload is copied into the frame.
-func (d *Dispatcher) dispatch(pbuf *packet.Buffer) error {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return err
-	}
-	return d.dispatchFrame(f)
 }
 
 // dispatchFrame always consumes f, including on error.
@@ -197,32 +186,6 @@ func (d *Dispatcher) processDataChan() {
 // frameToBuffer converts a frame to the legacy packet.Buffer view. The payload
 // is copied because the legacy handlers treat the buffer as owned and the
 // frame is released immediately afterwards.
-// bufferToFrame converts a legacy packet.Buffer into a frame. It copies the
-// payload so the caller keeps ownership of pbuf.
-func bufferToFrame(pbuf *packet.Buffer) (*wire.Frame, error) {
-	if pbuf == nil {
-		return nil, nil
-	}
-	cmd := wire.Cmd(pbuf.Cmd() &^ 0x80)
-	class, ok := wire.ClassOf(cmd)
-	if !ok {
-		return nil, fmt.Errorf("node: unknown command 0x%02x", byte(cmd))
-	}
-	var payload []byte
-	var ackSize uint16
-	if cmd == wire.Cmd(wire.AckPushStreamData) {
-		ackSize = pbuf.DataACKSize()
-	} else {
-		payload = append([]byte(nil), pbuf.Payload...)
-	}
-	return wire.NewFrame(
-		class, cmd,
-		wire.Addr{IP: pbuf.SrcIP(), Port: pbuf.SrcPort()},
-		wire.Addr{IP: pbuf.DistIP(), Port: pbuf.DistPort()},
-		payload, ackSize,
-	)
-}
-
 func frameToBuffer(f *wire.Frame) *packet.Buffer {
 	b := packet.GetBuffer()
 	if err := (wire.Codec{}).EncodeHeader(f.Header(), b.Head[:]); err != nil {

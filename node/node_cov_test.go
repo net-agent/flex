@@ -80,14 +80,14 @@ func TestNodeServeRecoversReadPanic(t *testing.T) {
 	assert.True(t, h.contains("panic recovered in Node.Serve"))
 }
 
-func TestNodeCloseFallsBackToPacketConn(t *testing.T) {
+func TestNodeCloseClosesTransport(t *testing.T) {
 	c1, c2 := packet.Pipe()
 	defer c2.Close()
 
-	n := &Node{pconn: c1, done: make(chan struct{})}
+	n := New(c1)
 	require.NoError(t, n.Close())
 
-	// The peer read must fail immediately because the packet conn was closed.
+	// The peer read must fail immediately because the link closed the transport.
 	_, err := c2.ReadBuffer()
 	assert.Error(t, err)
 }

@@ -36,10 +36,7 @@ type FlowConfig struct {
 }
 
 type Node struct {
-	// pconn is retained for compatibility/tests (the public constructors still
-	// accept packet.Conn). All I/O goes through lnk.
-	pconn packet.Conn
-	lnk   *link.Link
+	lnk *link.Link
 
 	dispatcher Dispatcher
 	heartbeat  Heartbeat
@@ -104,24 +101,23 @@ func newWithConfig(conn packet.Conn, portMin, portMax uint16, heartbeatInterval 
 			LegacyWire: true,
 		})
 	}
-	return newNodeWithLink(lnk, conn, portMin, portMax, heartbeatInterval)
+	return newNodeWithLink(lnk, portMin, portMax, heartbeatInterval)
 }
 
 // NewFromLink creates a Node around an already-established link (secure or
 // direct). It is primarily useful for tests and advanced integrations that
 // perform the handshake themselves.
 func NewFromLink(lnk *link.Link) *Node {
-	n, _ := newNodeWithLink(lnk, nil, 1000, 0xFFFF, DefaultHeartbeatInterval)
+	n, _ := newNodeWithLink(lnk, 1000, 0xFFFF, DefaultHeartbeatInterval)
 	return n
 }
 
-func newNodeWithLink(lnk *link.Link, pconn packet.Conn, portMin, portMax uint16, heartbeatInterval time.Duration) (*Node, error) {
+func newNodeWithLink(lnk *link.Link, portMin, portMax uint16, heartbeatInterval time.Duration) (*Node, error) {
 	portm, err := idpool.New(portMin, portMax)
 	if err != nil {
 		return nil, err
 	}
 	node := &Node{
-		pconn:     pconn,
 		lnk:       lnk,
 		done:      make(chan struct{}),
 		logger:    slog.Default(),
@@ -374,8 +370,6 @@ func (node *Node) Close() error {
 		// 5. 关闭底层连接，使 readLoop 退出
 		if node.lnk != nil {
 			_ = node.lnk.Close()
-		} else if node.pconn != nil {
-			_ = node.pconn.Close()
 		}
 	})
 	return nil

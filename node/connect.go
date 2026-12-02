@@ -33,7 +33,7 @@ func Connect(conn packet.Conn, domain, mac, password string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n, err := newNodeWithLink(lnk, conn, 1000, 0xFFFF, DefaultHeartbeatInterval)
+	n, err := newNodeWithLink(lnk, 1000, 0xFFFF, DefaultHeartbeatInterval)
 	if err != nil {
 		_ = lnk.Close()
 		return nil, err
