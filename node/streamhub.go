@@ -84,11 +84,9 @@ func (hub *StreamHub) scheduleStreamCleanup(sid uint64, s *stream.Stream) {
 		if cur, ok := hub.streams.Load(sid); ok && cur == s {
 			hub.streams.Delete(sid)
 		}
-		if hub.portm != nil {
-			if port := s.GetBoundPort(); port > 0 {
-				if err := hub.portm.Release(port); err != nil && hub.host != nil {
-					hub.host.logger.Warn("release port failed", "port", port, "error", err)
-				}
+		if port := s.GetBoundPort(); port > 0 {
+			if err := hub.portm.Release(port); err != nil {
+				hub.host.logger.Warn("release port failed", "port", port, "error", err)
 			}
 		}
 		hub.recordClosedState(s.GetState())
@@ -189,9 +187,7 @@ func (hub *StreamHub) GetClosedStates(pos int64) ([]*stream.State, int64) {
 func (hub *StreamHub) handleData(f *wire.Frame) error {
 	c, err := hub.getStream(f.SID().Uint64())
 	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data: stream not found, possibly closed", "sid", f.SID().String())
-		}
+		hub.host.logger.Warn("push data: stream not found, possibly closed", "sid", f.SID().String())
 		f.Release()
 		return nil
 	}
@@ -203,9 +199,7 @@ func (hub *StreamHub) handleData(f *wire.Frame) error {
 func (hub *StreamHub) handleAckData(f *wire.Frame) error {
 	c, err := hub.getStream(f.SID().Uint64())
 	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data ack: stream not found, possibly closed", "sid", f.SID().String())
-		}
+		hub.host.logger.Warn("push data ack: stream not found, possibly closed", "sid", f.SID().String())
 		f.Release()
 		return nil
 	}
@@ -219,13 +213,10 @@ func (hub *StreamHub) handleClose(f *wire.Frame) error {
 	if err != nil {
 		// The stream may have detached (both directions closed) just before the
 		// peer's Close arrives. Reply AckClose anyway, otherwise the peer waits
-		// for its full close-ack timeout. This mirrors the legacy
-		// handleCmdCloseStream path.
-		if hub.host != nil {
-			ack, ackErr := wire.NewEmpty(wire.AckCloseStream, f.Dst(), f.Src())
-			if ackErr == nil {
-				_ = hub.host.SendFrame(ack)
-			}
+		// for its full close-ack timeout.
+		ack, ackErr := wire.NewEmpty(wire.AckCloseStream, f.Dst(), f.Src())
+		if ackErr == nil {
+			_ = hub.host.SendFrame(ack)
 		}
 		f.Release()
 		return nil

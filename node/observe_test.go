@@ -323,10 +323,6 @@ func TestTraceNilSafe(t *testing.T) {
 	defer n.Close()
 	n.trace.streamOpen(nil)
 	n.trace.streamClosed(nil)
-
-	var nilNode *Node
-	nilNode.traceStreamOpen(nil)
-	nilNode.traceStreamClosed(nil)
 }
 
 type captureHandler struct {

@@ -116,13 +116,6 @@ func TestRatesSinceSkipsNilStreams(t *testing.T) {
 	assert.Empty(t, r.Streams, "nil and unmatched streams must be skipped")
 }
 
-func TestTracePortExhaustedNilNodeIsSafe(t *testing.T) {
-	var n *Node
-	assert.NotPanics(t, func() {
-		n.tracePortExhausted("shared", assert.AnError)
-	})
-}
-
 func TestListenHubOpenFrameWindowClamp(t *testing.T) {
 	n, frames := newTappedNode(t)
 	n.SetDetachRetention(0) // clean detached streams synchronously

@@ -187,25 +187,17 @@ func (t *Trace) portExhausted(pool string, err error) {
 	}
 }
 
-// 以下两个转发方法供 streamHub 调用。streamHub 的部分单测以 nil host 初始化，
-// 在 *Node 上统一做 nil 兜底，使调用点保持一行：hub.host.traceStreamOpen(st)。
+// 以下两个转发方法供 streamHub 调用，调用点保持一行：hub.host.traceStreamOpen(st)。
 func (node *Node) traceStreamOpen(st *stream.State) {
-	if node != nil {
-		node.trace.streamOpen(st)
-	}
+	node.trace.streamOpen(st)
 }
 
 func (node *Node) traceStreamClosed(st *stream.State) {
-	if node != nil {
-		node.trace.streamClosed(st)
-	}
+	node.trace.streamClosed(st)
 }
 
 // tracePortExhausted 累计端口耗尽失败并触发 Trace 钩子，供 dialer/pinger 调用。
 func (node *Node) tracePortExhausted(pool string, err error) {
-	if node == nil {
-		return
-	}
 	atomic.AddInt64(&node.failures.PortExhausted, 1)
 	node.trace.portExhausted(pool, err)
 }

@@ -36,43 +36,32 @@ func TestStreamHubMissingStreamConsumesFrames(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		host   bool
 		frame  func(t *testing.T, released *bool) *wire.Frame
 		handle func(*StreamHub, *wire.Frame) error
 	}{
 		{
-			name: "data without host",
+			name: "data",
 			frame: func(t *testing.T, released *bool) *wire.Frame {
 				return makeFrame(t, wire.ClassData, wire.Cmd(wire.CmdPushStreamData), []byte("x"), 0, released)
 			},
 			handle: func(h *StreamHub, f *wire.Frame) error { return h.handleData(f) },
 		},
 		{
-			name: "data with host",
-			host: true,
-			frame: func(t *testing.T, released *bool) *wire.Frame {
-				return makeFrame(t, wire.ClassData, wire.Cmd(wire.CmdPushStreamData), []byte("x"), 0, released)
-			},
-			handle: func(h *StreamHub, f *wire.Frame) error { return h.handleData(f) },
-		},
-		{
-			name: "ack data with host",
-			host: true,
+			name: "ack data",
 			frame: func(t *testing.T, released *bool) *wire.Frame {
 				return makeFrame(t, wire.ClassData, wire.Cmd(wire.AckPushStreamData), nil, 9, released)
 			},
 			handle: func(h *StreamHub, f *wire.Frame) error { return h.handleAckData(f) },
 		},
 		{
-			name: "close ack without host",
+			name: "close ack",
 			frame: func(t *testing.T, released *bool) *wire.Frame {
 				return makeFrame(t, wire.ClassControl, wire.Cmd(wire.AckCloseStream), nil, 0, released)
 			},
 			handle: func(h *StreamHub, f *wire.Frame) error { return h.handleCloseAck(f) },
 		},
 		{
-			name: "close with host still replies then releases",
-			host: true,
+			name: "close still replies then releases",
 			frame: func(t *testing.T, released *bool) *wire.Frame {
 				return makeFrame(t, wire.ClassControl, wire.Cmd(wire.CmdCloseStream), nil, 0, released)
 			},
@@ -82,13 +71,11 @@ func TestStreamHubMissingStreamConsumesFrames(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var host *Node
-			if tc.host {
-				host = New(nil) // no link: the AckClose write is dropped, frame still released
-				host.SetLogger(slog.New(slog.DiscardHandler))
-				t.Cleanup(func() { _ = host.Close() })
-			}
-			hub := newStreamHub(host, newTestPool(t))
+			// no link: the AckClose write is dropped, the frame is still released
+			node := newTestNode(t)
+			node.SetLogger(slog.New(slog.DiscardHandler))
+			hub := newStreamHub(node, newTestPool(t))
+
 			var released bool
 			f := tc.frame(t, &released)
 			require.NoError(t, tc.handle(hub, f))
