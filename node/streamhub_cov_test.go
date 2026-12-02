@@ -19,14 +19,6 @@ func TestStreamHubInvalidEntries(t *testing.T) {
 	_, err := hub.getStream(1)
 	assert.ErrorIs(t, err, errInvalidStreamType)
 
-	_, err = hub.detachStream(2)
-	assert.ErrorIs(t, err, errStreamNotFound)
-
-	_, err = hub.detachStream(1)
-	assert.ErrorIs(t, err, errInvalidStreamType)
-	_, loaded := hub.streams.Load(uint64(1))
-	assert.False(t, loaded, "detachStream must remove the invalid entry")
-
 	hub.streams.Store(uint64(3), 42)
 	assert.False(t, hub.closeStreamByIndex(0), "non-stream entries must be ignored")
 }

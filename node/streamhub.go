@@ -76,18 +76,6 @@ func (hub *StreamHub) getStream(sid uint64) (*stream.Stream, error) {
 	return c, nil
 }
 
-func (hub *StreamHub) detachStream(sid uint64) (*stream.Stream, error) {
-	it, found := hub.streams.LoadAndDelete(sid)
-	if !found {
-		return nil, errStreamNotFound
-	}
-	c, ok := it.(*stream.Stream)
-	if !ok {
-		return nil, errInvalidStreamType
-	}
-	return c, nil
-}
-
 func (hub *StreamHub) scheduleStreamCleanup(sid uint64, s *stream.Stream) {
 	doCleanup := func() {
 		// Guard against SID reuse: only remove if this SID still points to the same stream.

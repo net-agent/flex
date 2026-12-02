@@ -33,13 +33,10 @@ func TestGetStreamBySID(t *testing.T) {
 	_, err = hub.getStream(100)
 	assert.Equal(t, err, errStreamNotFound, "cover test: errStreamNotFound")
 
-	// 测试分支：convert failed (detachStream)
+	// 测试分支：convert failed
 	hub.streams.Store(uint64(100), 1234)
-	_, err = hub.detachStream(100)
+	_, err = hub.getStream(100)
 	assert.Equal(t, err, errInvalidStreamType, "cover test: errInvalidStreamType")
-
-	_, loaded := hub.streams.Load(uint64(100))
-	assert.False(t, loaded, "test detachStream deletes entry")
 
 	// 测试分支：正常通过
 	s := stream.New(nil, 0)
@@ -48,16 +45,8 @@ func TestGetStreamBySID(t *testing.T) {
 	assert.Nil(t, err, "test getStream")
 	assert.Equal(t, retStream, s, "retStream should equal to s")
 
-	_, loaded = hub.streams.Load(uint64(200))
+	_, loaded := hub.streams.Load(uint64(200))
 	assert.True(t, loaded, "getStream should not delete entry")
-
-	// 测试分支：detachStream 正常通过
-	retStream, err = hub.detachStream(uint64(200))
-	assert.Nil(t, err, "test detachStream")
-	assert.Equal(t, retStream, s, "retStream should equal to s")
-
-	_, loaded = hub.streams.Load(uint64(200))
-	assert.False(t, loaded, "detachStream should delete entry")
 }
 
 func TestStreamList(t *testing.T) {

@@ -61,13 +61,6 @@ func TestAttachStream(t *testing.T) {
 	ret1, err := n.streamHub.getStream(sid)
 	assert.Nil(t, err, "want nil err")
 	assert.Equal(t, ret1, ctx, "return value should be ctx")
-
-	ret2, err := n.streamHub.detachStream(sid)
-	assert.Nil(t, err, "want nil err")
-	assert.Equal(t, ret2, ctx, "return value should be ctx")
-
-	_, err = n.streamHub.getStream(sid)
-	assert.Equal(t, err, errStreamNotFound, "getAndDelete flag should work")
 }
 
 func TestKeepalive(t *testing.T) {

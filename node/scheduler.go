@@ -60,9 +60,3 @@ func (s *Session) SetSchedulerConfig(cfg SchedulerConfig) {
 		s.dialer.SetSchedulerConfig(internal)
 	}
 }
-
-func (s *Session) schedulerConfig() sched.SchedulerConfig {
-	s.schedMu.RLock()
-	defer s.schedMu.RUnlock()
-	return s.schedCfg
-}
