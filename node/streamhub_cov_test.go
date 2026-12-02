@@ -13,7 +13,7 @@ import (
 )
 
 func TestStreamHubInvalidEntries(t *testing.T) {
-	hub := &StreamHub{}
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 	hub.streams.Store(uint64(1), "not-a-stream")
 
 	_, err := hub.getStream(1)
@@ -82,13 +82,13 @@ func TestStreamHubMissingStreamConsumesFrames(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			hub := &StreamHub{}
+			var host *Node
 			if tc.host {
-				n := New(nil) // no link: the AckClose write is dropped, frame still released
-				n.SetLogger(slog.New(slog.DiscardHandler))
-				hub.host = n
-				t.Cleanup(func() { _ = n.Close() })
+				host = New(nil) // no link: the AckClose write is dropped, frame still released
+				host.SetLogger(slog.New(slog.DiscardHandler))
+				t.Cleanup(func() { _ = host.Close() })
 			}
+			hub := newStreamHub(host, newTestPool(t))
 			var released bool
 			f := tc.frame(t, &released)
 			require.NoError(t, tc.handle(hub, f))
@@ -158,8 +158,7 @@ func TestStreamHubCloseForMissingStreamRepliesAck(t *testing.T) {
 }
 
 func TestStreamHubFrameHandlersWithLiveStream(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	s := stream.New(nil, 0)
 	src, dst := wire.Addr{IP: 2, Port: 100}, wire.Addr{IP: 1, Port: 200}

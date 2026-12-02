@@ -26,7 +26,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, msg
 }
 
 func TestGetStreamBySID(t *testing.T) {
-	hub := &StreamHub{}
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 	var err error
 
 	// 测试分支：stream not found
@@ -139,8 +139,7 @@ func TestAttachStream_OnDetachReleasesPortAndRecordsState(t *testing.T) {
 	pool, err := idpool.New(1000, 1000)
 	assert.Nil(t, err)
 
-	hub := &StreamHub{}
-	hub.init(nil, pool)
+	hub := newStreamHub(newTestNode(t), pool)
 
 	port, err := pool.Allocate()
 	assert.Nil(t, err)
@@ -182,8 +181,7 @@ func TestAttachStream_OnDetachDoesNotDeleteReusedSID(t *testing.T) {
 	pool, err := idpool.New(1000, 1001)
 	assert.Nil(t, err)
 
-	hub := &StreamHub{}
-	hub.init(nil, pool)
+	hub := newStreamHub(newTestNode(t), pool)
 
 	sid := uint64(888)
 
@@ -211,8 +209,7 @@ func TestAttachStream_OnDetachDoesNotDeleteReusedSID(t *testing.T) {
 }
 
 func TestGetClosedStatesIncremental(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	// 空缓冲区：无数据，pos 保持 0
 	states, pos := hub.GetClosedStates(0)
@@ -241,8 +238,7 @@ func TestGetClosedStatesIncremental(t *testing.T) {
 }
 
 func TestGetClosedStatesRingWrap(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	for i := 0; i < maxClosedStates+10; i++ {
 		hub.recordClosedState(&stream.State{Index: int32(i)})
@@ -260,8 +256,7 @@ func TestGetClosedStatesRingWrap(t *testing.T) {
 }
 
 func TestCloseStreamByIndex(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	s := stream.New(nil, 0)
 	index := s.GetState().Index

@@ -14,7 +14,7 @@ import (
 )
 
 func TestGetListenerByPort(t *testing.T) {
-	hub := &ListenHub{}
+	hub := newListenHub(newTestNode(t), newTestPool(t))
 	port1 := uint16(100)
 	port2 := uint16(200)
 

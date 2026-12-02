@@ -333,8 +333,7 @@ func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
 	n := New(pc)
 	defer n.Close()
 
-	d1 := &Dialer{}
-	d1.init(n, portm)
+	d1 := newDialer(n, portm)
 
 	// Pre-register the first port so the pending registration fails.
 	_, err = d1.pending.Register(1)
@@ -363,8 +362,7 @@ func TestDialPayloadTimeoutAndWriteFailed(t *testing.T) {
 	n := New(pc)
 	defer n.Close()
 
-	d1 := &Dialer{}
-	d1.init(n, portm)
+	d1 := newDialer(n, portm)
 	d1.SetDialTimeout(time.Millisecond * 100)
 
 	// dst IP 0 routes locally; no dispatcher is running, so the request is

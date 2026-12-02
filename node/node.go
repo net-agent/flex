@@ -38,13 +38,13 @@ type FlowConfig struct {
 type Node struct {
 	lnk *link.Link
 
-	dispatcher Dispatcher
-	heartbeat  Heartbeat
-	listenHub  ListenHub
-	dialer     Dialer
-	pinger     Pinger
-	watcher    Watcher
-	streamHub  StreamHub
+	dispatcher *Dispatcher
+	heartbeat  *Heartbeat
+	listenHub  *ListenHub
+	dialer     *Dialer
+	pinger     *Pinger
+	watcher    *Watcher
+	streamHub  *StreamHub
 	logger     *slog.Logger
 
 	network string
@@ -112,11 +112,22 @@ func NewFromLink(lnk *link.Link) *Node {
 	return n
 }
 
+// pinger 与 watcher 各自使用独立端口域，与 shared 域（dial/listen/stream）
+// 分离，避免与流的本地端口争用。
+const (
+	pingPortMin, pingPortMax   uint16 = 1, 0xFFFF
+	watchPortMin, watchPortMax uint16 = 1, 0xFFFF
+)
+
 func newNodeWithLink(lnk *link.Link, portMin, portMax uint16, heartbeatInterval time.Duration) (*Node, error) {
-	portm, err := idpool.New(portMin, portMax)
+	sharedPorts, err := idpool.New(portMin, portMax)
 	if err != nil {
 		return nil, err
 	}
+	// ping/watch 的端口域固定为 1..0xFFFF，idpool.New 不会失败。
+	pingPorts, _ := idpool.New(pingPortMin, pingPortMax)
+	watchPorts, _ := idpool.New(watchPortMin, watchPortMax)
+
 	node := &Node{
 		lnk:       lnk,
 		done:      make(chan struct{}),
@@ -124,23 +135,27 @@ func newNodeWithLink(lnk *link.Link, portMin, portMax uint16, heartbeatInterval 
 		startedAt: time.Now(),
 	}
 
-	node.listenHub.init(node, portm)
-	node.dialer.init(node, portm)
-	node.pinger.init(node)
-	node.watcher.init(node)
-	node.streamHub.init(node, portm)
-	node.heartbeat.init(node, heartbeatInterval)
-	node.dispatcher.init(node)
-
-	node.heartbeat.SetChecker(func() error {
-		rtt, err := node.PingDomain("", time.Second*2)
-		if err == nil {
-			node.heartbeat.setLastRTT(rtt)
-		}
-		return err
-	})
+	// 构造顺序即依赖顺序：dispatcher 把其余组件的 handler 注册进命令表，
+	// 因此必须最后构造。
+	node.listenHub = newListenHub(node, sharedPorts)
+	node.dialer = newDialer(node, sharedPorts)
+	node.pinger = newPinger(node, pingPorts)
+	node.watcher = newWatcher(node, watchPorts)
+	node.streamHub = newStreamHub(node, sharedPorts)
+	node.heartbeat = newHeartbeat(node, heartbeatInterval, node.probeSwitcher)
+	node.dispatcher = newDispatcher(node)
 
 	return node, nil
+}
+
+// probeSwitcher 是心跳探活回调：经 pinger 测量到中转节点的 RTT。
+// 心跳在 ticker 触发后才执行，此时 node.heartbeat 必然已经赋值。
+func (node *Node) probeSwitcher() error {
+	rtt, err := node.PingDomain("", time.Second*2)
+	if err == nil {
+		node.heartbeat.setLastRTT(rtt)
+	}
+	return err
 }
 
 // transportFor returns the shared framing view of a packet.Conn.

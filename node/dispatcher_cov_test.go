@@ -40,7 +40,7 @@ func TestFrameToBufferBranches(t *testing.T) {
 
 func TestDispatcherStartRejectsRepeatRun(t *testing.T) {
 	n := New(nil)
-	d := &n.dispatcher
+	d := n.dispatcher
 	require.NoError(t, d.start())
 	t.Cleanup(d.stop)
 
@@ -57,7 +57,7 @@ func newDispatcherHarness(t *testing.T) (*Node, *Dispatcher, *captureHandler) {
 	n.SetDomain("dispatcher-node")
 	n.SetLogger(slog.New(h))
 
-	d := &n.dispatcher
+	d := n.dispatcher
 	require.NoError(t, d.start())
 	go d.processCmdChan()
 	go d.processDataChan()

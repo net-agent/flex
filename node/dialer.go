@@ -31,10 +31,12 @@ type Dialer struct {
 	pending pending.Requests[*stream.Stream]
 }
 
-func (d *Dialer) init(host *Node, portm *idpool.Pool) {
-	d.host = host
-	d.portm = portm
-	d.SetDialTimeout(time.Second * 15)
+func newDialer(host *Node, portm *idpool.Pool) *Dialer {
+	return &Dialer{
+		host:    host,
+		portm:   portm,
+		timeout: time.Second * 15,
+	}
 }
 
 func (d *Dialer) SetDialTimeout(timeout time.Duration) { d.timeout = timeout }

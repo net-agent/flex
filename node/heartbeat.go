@@ -13,10 +13,14 @@ type Heartbeat struct {
 	checker       func() error
 }
 
-func (h *Heartbeat) init(host *Node, interval time.Duration) {
-	h.host = host
+func newHeartbeat(host *Node, interval time.Duration, checker func() error) *Heartbeat {
+	h := &Heartbeat{
+		host:     host,
+		interval: interval,
+		checker:  checker,
+	}
 	h.lastWriteTime.Store(time.Now().UnixNano())
-	h.interval = interval
+	return h
 }
 
 // Touch 更新最后写入时间

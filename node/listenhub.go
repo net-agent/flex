@@ -29,9 +29,8 @@ type ListenHub struct {
 	listeners sync.Map // map[port]*Listener
 }
 
-func (hub *ListenHub) init(host *Node, portm *idpool.Pool) {
-	hub.host = host
-	hub.portm = portm
+func newListenHub(host *Node, portm *idpool.Pool) *ListenHub {
+	return &ListenHub{host: host, portm: portm}
 }
 
 func (hub *ListenHub) Listen(port uint16) (net.Listener, error) {

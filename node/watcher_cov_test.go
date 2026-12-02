@@ -123,7 +123,7 @@ func TestWatcherPendingRemovedWhileWaiting(t *testing.T) {
 func TestWatcherFrames(t *testing.T) {
 	n := New(nil)
 	defer n.Close()
-	w := &n.watcher
+	w := n.watcher
 
 	t.Run("ack success completes pending with snapshot", func(t *testing.T) {
 		ch, err := w.pending.Register(7)
@@ -200,7 +200,7 @@ func TestWatcherFrames(t *testing.T) {
 
 func TestWatcherResyncDedupAndSnapshot(t *testing.T) {
 	n, _ := newTappedNode(t)
-	w := &n.watcher
+	w := n.watcher
 
 	w.view.applySnapshot([]packet.PresenceState{{Domain: "d", Online: true, IP: 7, Version: 1}})
 

@@ -21,9 +21,8 @@ type Pinger struct {
 	ignorePing bool // 为 true 时忽略所有 ping 请求
 }
 
-func (p *Pinger) init(host *Node) {
-	p.host = host
-	p.portm, _ = idpool.New(1, 0xffff)
+func newPinger(host *Node, portm *idpool.Pool) *Pinger {
+	return &Pinger{host: host, portm: portm}
 }
 
 // SetIgnorePing 设置为 true 时，不响应任何 ping 请求，做丢包处理

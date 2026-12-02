@@ -38,9 +38,8 @@ type Watcher struct {
 	resyncing sync.Map // domain → struct{}，缺口重同步去重
 }
 
-func (w *Watcher) init(host *Node) {
-	w.host = host
-	w.portm, _ = idpool.New(1, 0xffff)
+func newWatcher(host *Node, portm *idpool.Pool) *Watcher {
+	return &Watcher{host: host, portm: portm}
 }
 
 // SetHandler 设置 presence 事件回调，可在运行期间替换。

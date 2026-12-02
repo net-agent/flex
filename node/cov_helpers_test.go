@@ -7,10 +7,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/idpool"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
+	"github.com/stretchr/testify/require"
 )
+
+// newTestNode returns a fully constructed node for component-level tests.
+// It has no link and starts no goroutines.
+func newTestNode(t *testing.T) *Node {
+	t.Helper()
+	n := New(nil)
+	t.Cleanup(func() { _ = n.Close() })
+	return n
+}
+
+// newTestPool returns a full-range port pool for component-level tests.
+func newTestPool(t *testing.T) *idpool.Pool {
+	t.Helper()
+	p, err := idpool.New(1, 0xFFFF)
+	require.NoError(t, err)
+	return p
+}
 
 // tappedFrame is a plain-text copy of a frame observed at the link boundary.
 // Copies are used because the link owns (and recycles) the frame after the tap

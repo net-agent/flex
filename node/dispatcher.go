@@ -28,12 +28,16 @@ type Dispatcher struct {
 
 type frameHandler func(*wire.Frame) error
 
-func (d *Dispatcher) init(host *Node) {
-	d.host = host
-	// Legacy maps are kept for RegisterCmdHandler/RegisterDataHandler users.
-	// Built-in commands are handled by the frame maps below.
-	d.cmdHandlers = make(map[byte]func(*packet.Buffer))
-	d.dataHandlers = make(map[byte]func(*packet.Buffer))
+// newDispatcher builds a dispatcher and registers the built-in handlers.
+// It must be called after the components it references are constructed.
+func newDispatcher(host *Node) *Dispatcher {
+	d := &Dispatcher{
+		host: host,
+		// Legacy maps are kept for RegisterCmdHandler/RegisterDataHandler users.
+		// Built-in commands are handled by the frame maps below.
+		cmdHandlers:  make(map[byte]func(*packet.Buffer)),
+		dataHandlers: make(map[byte]func(*packet.Buffer)),
+	}
 
 	d.frameCmdHandlers = map[wire.Cmd]frameHandler{
 		wire.Cmd(wire.CmdOpenStream):        host.listenHub.handleOpenFrame,
@@ -49,6 +53,7 @@ func (d *Dispatcher) init(host *Node) {
 		wire.Cmd(wire.CmdCloseStream):    host.streamHub.handleClose,
 		wire.Cmd(wire.AckCloseStream):    host.streamHub.handleCloseAck,
 	}
+	return d
 }
 
 // RegisterCmdHandler 注册控制包处理函数（兼容旧 API）。

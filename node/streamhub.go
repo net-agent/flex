@@ -37,10 +37,12 @@ type StreamHub struct {
 	detachRetention time.Duration
 }
 
-func (hub *StreamHub) init(host *Node, portm *idpool.Pool) {
-	hub.host = host
-	hub.portm = portm
-	hub.detachRetention = DefaultDetachRetention
+func newStreamHub(host *Node, portm *idpool.Pool) *StreamHub {
+	return &StreamHub{
+		host:            host,
+		portm:           portm,
+		detachRetention: DefaultDetachRetention,
+	}
 }
 
 func (hub *StreamHub) attachStream(s *stream.Stream, sid uint64) error {
