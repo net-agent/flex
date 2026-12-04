@@ -148,7 +148,7 @@ PSK ──Argon2id(64MB,3,4) 或 HKDF──> K_boot
 | Link/公平写 | `link/link.go`、`link/fair.go` |
 | v4 握手/密钥 | `link/handshake.go`、`link/keys.go` |
 | 头/控制加密 | `link/secure.go` |
-| Node 帧处理 | `node/dispatcher.go`、`node/node.go`、`node/session.go` |
+| Node 帧处理 | `node/dispatcher.go`、`node/node.go`、`node/streamhub.go` |
 | Switcher 帧路由 | `switcher/context.go`、`switcher/router.go`、`switcher/server.go` |
 | 契约测试 | `wire/contract_test.go`、`link/secure_test.go`、`link/fair_test.go` |
 

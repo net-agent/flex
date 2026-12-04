@@ -146,6 +146,8 @@ ln, err := sess.Listen(80)
 
 关于详细的使用方法、配置和 API 参考，请参阅 **[开发者手册](docs/manual_zh.md)**。
 
+- **[架构文档](docs/architecture_zh.md)** —— 分层、wire/link、Node/Session 的职责边界。
+- **[node 审阅地图](docs/node_review_map_zh.md)** —— 面向贡献者的内部结构、锁域、不变量与改动影响面。
 - **[FairConn 调度可视化](docs/fairconn_visualizer.html)** —— 单文件交互页：写路径架构、实时调度模拟、C/A/B 策略同场对比。
 
 ## 状态查询 API

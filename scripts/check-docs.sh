@@ -15,6 +15,20 @@ stale_patterns=(
   "DefaultAppendDataTimeout"
   "DefaultSplitSize = 63KB"
   "bytesChan"
+  # node 兼容层清理后删除的 handler 适配器与旧入口（2026-12）
+  "handleCmdOpenStream"
+  "handleCmdPingDomain"
+  "handleAckPingDomain"
+  "handleAckSubscribePresence"
+  "handleCmdNotifyPresence"
+  "handleCmdPushStreamData"
+  "handleAckPushStreamData"
+  "handleCmdCloseStream"
+  "handleAckCloseStream"
+  "handleAckOpenStream"
+  "dialPbuf"
+  "bufferToFrame"
+  "detachStream"
 )
 
 while IFS= read -r doc; do
@@ -35,6 +49,21 @@ fi
 # 3) Example 函数必须通过（编译 + 输出匹配）
 if ! go test -run '^Example' -count=1 ./...; then
   echo "ERROR: Go Example tests failed" >&2
+  fail=1
+fi
+
+# 4) node 审阅地图必须覆盖全部生产文件。新增/删除 node/*.go 时同步更新地图。
+map="docs/node_review_map_zh.md"
+if [ -f "$map" ]; then
+  while IFS= read -r file; do
+    base="$(basename "$file")"
+    if ! grep -Fq -- "$base" "$map"; then
+      echo "ERROR: $map does not cover $file" >&2
+      fail=1
+    fi
+  done < <(find node -maxdepth 1 -name '*.go' ! -name '*_test.go' | sort)
+else
+  echo "ERROR: missing $map" >&2
   fail=1
 fi
 
