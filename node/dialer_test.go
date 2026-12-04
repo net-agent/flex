@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
@@ -302,10 +303,12 @@ func TestHandleAckOpen(t *testing.T) {
 }
 
 func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
+	h := &captureHandler{}
 	n := New(nil)
 	n.SetDetachRetention(0)
 	n.SetDomain("test1")
 	n.SetIP(1)
+	n.SetLogger(slog.New(h))
 	defer n.Close()
 
 	ack := packet.OpenStreamACK{OK: true, WindowSize: 1024}
@@ -321,6 +324,36 @@ func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
 
 	_, err = n.streamHub.getStream(sid)
 	assert.Equal(t, errStreamNotFound, err, "late ack should not leave an attached orphan stream")
+	assert.False(t, h.contains("release port failed"), "late ack must not release the port twice")
+}
+
+func TestDialStreamReleasesPortOnClose(t *testing.T) {
+	n1, n2 := Pipe("test1", "test2")
+	defer n1.Close()
+	defer n2.Close()
+	n1.SetDetachRetention(0) // release the local port as soon as the stream detaches
+
+	l, err := n2.Listen(80)
+	require.NoError(t, err)
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+
+	s, err := n1.Dial("test2:80")
+	require.NoError(t, err)
+	require.Equal(t, 1, n1.dialer.portm.InUse(), "dialed stream must own its local port")
+
+	require.NoError(t, s.Close())
+	require.Eventually(t, func() bool {
+		return n1.dialer.portm.InUse() == 0
+	}, 2*time.Second, 10*time.Millisecond, "local port must be released when the stream detaches")
 }
 
 func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
@@ -339,7 +372,7 @@ func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
 	_, err = d1.pending.Register(1)
 	require.NoError(t, err)
 
-	_, err = d1.dialPayload(0, wire.Addr{IP: 0}, nil, "")
+	_, err = d1.dialPayload(wire.Addr{IP: 0}, nil, "")
 	assert.Equal(t, pending.ErrAlreadyRegistered, err)
 
 	// Exhaust the pool: allocation must fail before sending.
@@ -348,7 +381,7 @@ func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
 			break
 		}
 	}
-	_, err = d1.dialPayload(0, wire.Addr{IP: 0}, nil, "")
+	_, err = d1.dialPayload(wire.Addr{IP: 0}, nil, "")
 	assert.ErrorIs(t, err, idpool.ErrPoolExhausted)
 }
 
@@ -367,11 +400,11 @@ func TestDialPayloadTimeoutAndWriteFailed(t *testing.T) {
 
 	// dst IP 0 routes locally; no dispatcher is running, so the request is
 	// dropped and the dial waits until its timeout.
-	_, err = d1.dialPayload(0, wire.Addr{IP: 0}, nil, "")
+	_, err = d1.dialPayload(wire.Addr{IP: 0}, nil, "")
 	assert.ErrorIs(t, err, ErrWaitResponseTimeout)
 
 	// dst IP 1 goes through the link; the pipe peer never reads, so the write
 	// times out.
-	_, err = d1.dialPayload(0, wire.Addr{IP: 1}, nil, "")
+	_, err = d1.dialPayload(wire.Addr{IP: 1}, nil, "")
 	assert.ErrorIs(t, err, ErrWriteDialPbufFailed)
 }

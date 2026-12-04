@@ -60,7 +60,7 @@ func (d *Dialer) DialDomain(domain string, port uint16) (*stream.Stream, error) 
 	}
 
 	req := packet.OpenStreamRequest{Domain: domain, WindowSize: uint32(d.host.effectiveWindowSize())}
-	return d.dialPayload(d.host.GetIP(), wire.Addr{IP: wire.MaxIP, Port: port}, req.Encode(), domain)
+	return d.dialPayload(wire.Addr{IP: wire.MaxIP, Port: port}, req.Encode(), domain)
 }
 
 // DialIP 通过 IP 信息进行 dial
@@ -70,63 +70,39 @@ func (d *Dialer) DialIP(ip, port uint16) (*stream.Stream, error) {
 	if ip == d.host.ip {
 		remoteDomain = d.host.domain
 	}
-	return d.dialPayload(d.host.GetIP(), wire.Addr{IP: ip, Port: port}, req.Encode(), remoteDomain)
+	return d.dialPayload(wire.Addr{IP: ip, Port: port}, req.Encode(), remoteDomain)
 }
 
 // dialPayload allocates a local port and sends the OpenStream control frame.
-func (d *Dialer) dialPayload(srcIP uint16, dst wire.Addr, payload []byte, remoteDomain string) (*stream.Stream, error) {
-	// 第一步：选择可用端口。
-	srcPort, err := d.portm.Allocate()
+func (d *Dialer) dialPayload(dst wire.Addr, payload []byte, remoteDomain string) (*stream.Stream, error) {
+	s, err := controlRoundTrip(d.host, d.portm, &d.pending, controlRequest{
+		cmd:     wire.CmdOpenStream,
+		dst:     dst,
+		payload: payload,
+		timeout: d.timeout,
+	}, controlPolicy{
+		poolName:   "shared", // dialer/listenHub/streamHub 共用一个端口池
+		timeoutErr: ErrWaitResponseTimeout,
+		writeErr:   ErrWriteDialPbufFailed,
+		keepPort:   true, // 成功后端口所有权转移给 stream
+		onFailure:  d.countFailure,
+	})
 	if err != nil {
-		d.host.tracePortExhausted("shared", err) // dialer/listenHub/streamHub 共用一个端口池
 		return nil, err
 	}
-	defer func() {
-		if srcPort > 0 {
-			d.portm.Release(srcPort)
-		}
-	}()
+	s.SetRemoteDomain(remoteDomain)
+	return s, nil
+}
 
-	// 第二步：创建用于接收 stream 的 chan。
-	ch, err := d.pending.Register(srcPort)
-	if err != nil {
-		return nil, err
-	}
-	defer d.pending.Remove(srcPort)
-
-	// 第三步：补齐 srcPort，向服务端发送 open 命令。
-	f, err := wire.NewControl(
-		wire.CmdOpenStream,
-		wire.Addr{IP: srcIP, Port: srcPort},
-		dst,
-		payload,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if err := d.host.SendFrame(f); err != nil {
+// countFailure maps round-trip failure stages to the dial failure counters.
+func (d *Dialer) countFailure(stage callStage) {
+	switch stage {
+	case callWriteFailed:
 		atomic.AddInt64(&d.host.failures.DialWriteFailed, 1)
-		return nil, fmt.Errorf("%w: %w", ErrWriteDialPbufFailed, err)
-	}
-
-	// 第四步：等待 ack。
-	select {
-	case res, ok := <-ch:
-		if !ok {
-			atomic.AddInt64(&d.host.failures.DialTimeout, 1)
-			return nil, ErrWaitResponseTimeout
-		}
-		if res.Err != nil {
-			atomic.AddInt64(&d.host.failures.DialRejected, 1)
-			return nil, res.Err
-		}
-		s := res.Val
-		s.SetRemoteDomain(remoteDomain)
-		srcPort = 0 // 端口所有权转移给 stream，阻止 defer 释放
-		return s, nil
-	case <-time.After(d.timeout):
+	case callTimeout:
 		atomic.AddInt64(&d.host.failures.DialTimeout, 1)
-		return nil, ErrWaitResponseTimeout
+	case callRejected:
+		atomic.AddInt64(&d.host.failures.DialRejected, 1)
 	}
 }
 
@@ -176,8 +152,10 @@ func (d *Dialer) handleAckOpenStreamFrame(f *wire.Frame) error {
 	err = d.pending.Complete(evKey, s, nil)
 	if err != nil {
 		if errors.Is(err, pending.ErrNotFound) {
-			// Dial caller already timed out/cancelled. Reclaim the stream
-			// immediately to avoid orphaned entries staying in StreamHub.
+			// Dial caller already timed out/cancelled and released the local
+			// port. Reclaim the stream immediately, but clear its bound port so
+			// cleanup does not release the same port a second time.
+			s.SetBoundPort(0)
 			_ = s.CloseRead()
 			_ = s.CloseWrite()
 			d.host.logger.Warn("late open-stream ack discarded", "sid", f.SID().String())

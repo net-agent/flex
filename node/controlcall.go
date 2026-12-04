@@ -1,0 +1,109 @@
+package node
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/pending"
+	"github.com/net-agent/flex/v4/wire"
+)
+
+// callStage identifies where a control exchange failed. Features map the
+// stages to their own failure counters.
+type callStage int
+
+const (
+	callWriteFailed callStage = iota // SendFrame failed
+	callTimeout                      // no ack before the deadline (or the waiter was closed)
+	callRejected                     // the peer answered with an error
+)
+
+// controlRequest describes one request/response exchange.
+type controlRequest struct {
+	cmd     wire.ControlCmd
+	dst     wire.Addr
+	payload []byte
+	timeout time.Duration
+}
+
+// controlPolicy captures the per-feature differences of an exchange.
+type controlPolicy struct {
+	poolName   string                // port pool name for Trace.PortExhausted
+	timeoutErr error                 // returned when no ack arrives
+	writeErr   error                 // optional wrapper for send failures
+	keepPort   bool                  // dial: the stream owns the local port after success
+	onFailure  func(stage callStage) // failure counter hook
+}
+
+func (p controlPolicy) fail(stage callStage) {
+	if p.onFailure != nil {
+		p.onFailure(stage)
+	}
+}
+
+// controlRoundTrip runs one control-plane request/response exchange:
+//
+//	allocate a local port -> register a pending waiter -> send the frame ->
+//	wait for the decoded ack (or timeout) -> release the port.
+//
+// The pending table belongs to the feature (keys are local ports drawn from
+// independent pools) and the ack handler stays feature-specific. On success
+// the local port is released unless policy.keepPort is set; on any failure it
+// is always released.
+func controlRoundTrip[T any](
+	host *Node,
+	ports *idpool.Pool,
+	waiters *pending.Requests[T],
+	req controlRequest,
+	policy controlPolicy,
+) (T, error) {
+	var zero T
+
+	port, err := ports.Allocate()
+	if err != nil {
+		host.tracePortExhausted(policy.poolName, err)
+		return zero, err
+	}
+	release := true
+	defer func() {
+		if release {
+			_ = ports.Release(port)
+		}
+	}()
+
+	ch, err := waiters.Register(port)
+	if err != nil {
+		return zero, err
+	}
+	defer waiters.Remove(port)
+
+	f, err := wire.NewControl(req.cmd, wire.Addr{IP: host.GetIP(), Port: port}, req.dst, req.payload)
+	if err != nil {
+		return zero, err
+	}
+	if err := host.SendFrame(f); err != nil {
+		policy.fail(callWriteFailed)
+		if policy.writeErr != nil {
+			return zero, fmt.Errorf("%w: %w", policy.writeErr, err)
+		}
+		return zero, err
+	}
+
+	select {
+	case res, ok := <-ch:
+		if !ok {
+			policy.fail(callTimeout)
+			return zero, policy.timeoutErr
+		}
+		if res.Err != nil {
+			policy.fail(callRejected)
+			return zero, res.Err
+		}
+		release = !policy.keepPort
+		return res.Val, nil
+	case <-time.After(req.timeout):
+		policy.fail(callTimeout)
+		return zero, policy.timeoutErr
+	}
+}
