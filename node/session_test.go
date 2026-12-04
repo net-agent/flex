@@ -109,6 +109,7 @@ func TestNewSession(t *testing.T) {
 	assert.NotNil(t, s.listeners)
 	assert.NotNil(t, s.ready)
 	assert.NotNil(t, s.done)
+	assert.NotNil(t, s.pres)
 }
 
 func TestSessionSetLogger(t *testing.T) {
@@ -1079,17 +1080,17 @@ func TestSessionWatchWhileOffline(t *testing.T) {
 	// 冷启动 Watch：等待首次连接直至超时，意图已记录
 	_, err = s.Watch(time.Second, "target")
 	assert.Equal(t, ErrSessionConnectTimeout, err)
-	s.presenceMu.RLock()
-	_, ok := s.watched["target"]
-	s.presenceMu.RUnlock()
+	s.pres.mu.RLock()
+	_, ok := s.pres.watched["target"]
+	s.pres.mu.RUnlock()
 	assert.True(t, ok, "watch intent should be recorded while offline")
 
 	// 离线 Unwatch：立即返回错误且意图被移除
 	err = s.Unwatch(time.Second, "target")
 	assert.Equal(t, ErrSessionDisconnected, err)
-	s.presenceMu.RLock()
-	_, ok = s.watched["target"]
-	s.presenceMu.RUnlock()
+	s.pres.mu.RLock()
+	_, ok = s.pres.watched["target"]
+	s.pres.mu.RUnlock()
 	assert.False(t, ok, "watch intent should be removed")
 }
 
@@ -1203,9 +1204,9 @@ func TestSessionWatchAndNotify(t *testing.T) {
 	assert.Nil(t, s.Unwatch(time.Second*3, "target"))
 	_, ok = s.GetPresence("target")
 	assert.False(t, ok)
-	s.presenceMu.RLock()
-	assert.Empty(t, s.watched)
-	s.presenceMu.RUnlock()
+	s.pres.mu.RLock()
+	assert.Empty(t, s.pres.watched)
+	s.pres.mu.RUnlock()
 }
 
 // 断线重连后 Session 应自动重订阅，并用新快照 reconcile 视图
@@ -1245,7 +1246,7 @@ func TestSessionDispatchPresence(t *testing.T) {
 	s.SetPresenceHandler(func(ev packet.PresenceEvent) { ch <- ev })
 
 	// 未见过的域名直接应用并投递
-	s.dispatchPresence(packet.PresenceEvent{Domain: "a", Version: 3, Online: true, IP: 7})
+	s.pres.dispatch(packet.PresenceEvent{Domain: "a", Version: 3, Online: true, IP: 7})
 	select {
 	case ev := <-ch:
 		assert.Equal(t, uint64(3), ev.Version)
@@ -1254,9 +1255,9 @@ func TestSessionDispatchPresence(t *testing.T) {
 	}
 
 	// stale：不投递、不污染视图
-	s.dispatchPresence(packet.PresenceEvent{Domain: "a", Version: 2, Online: false})
+	s.pres.dispatch(packet.PresenceEvent{Domain: "a", Version: 2, Online: false})
 	// gap：不投递，触发重同步（node 为 nil，静默返回）
-	s.dispatchPresence(packet.PresenceEvent{Domain: "a", Version: 5, Online: false})
+	s.pres.dispatch(packet.PresenceEvent{Domain: "a", Version: 5, Online: false})
 
 	select {
 	case ev := <-ch:

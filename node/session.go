@@ -93,17 +93,10 @@ type Session struct {
 	ready      chan struct{} // closed when node is ready; recreated each reconnect
 	firstReady chan struct{} // closed once on first Online; never recreated
 
-	// presence 订阅意图跨重连存活；view 由快照与事件增量维护，
-	// 重连后通过 resubscribePresence 用新快照 reconcile
-	presenceMu sync.RWMutex
-	watched    map[string]struct{}
-	handler    func(packet.PresenceEvent)
-	view       PresenceView
-	// epoch 标记当前 Node 连接代数，viewEpoch 记录视图最后一次权威重置的代数。
-	// 同一条连接内快照与事件在线上有序，但本地应用顺序可能颠倒，
-	// 因此只有跨连接（epoch 变化）才允许权威重置，避免旧快照回滚新事件。
-	epoch     atomic.Uint64
-	viewEpoch uint64 // 由 presenceMu 保护
+	// presence 订阅意图与本地视图（跨重连存活），独立于连接状态管理。
+	pres *presenceState
+	// epoch 标记当前 Node 连接代数，presence 用它判断快照是否需要权威重置。
+	epoch atomic.Uint64
 
 	trigger   chan struct{} // closed on first use (Listen/Dial/Watch/PingDomain) to start connecting
 	onceStart sync.Once
@@ -129,13 +122,18 @@ func NewSession(connector ConnectFunc, cfg SessionConfig) *Session {
 		cancel:     cancel,
 		config:     cfg,
 		listeners:  make(map[uint16]*SessionListener),
-		watched:    make(map[string]struct{}),
 		ready:      make(chan struct{}),
 		firstReady: make(chan struct{}),
 		trigger:    make(chan struct{}),
 		done:       make(chan struct{}),
 		logger:     slog.Default(),
 	}
+	s.pres = newPresenceState(presenceDeps{
+		waitNode:    s.waitNode,
+		currentNode: s.GetNode,
+		epoch:       func() uint64 { return s.epoch.Load() },
+		logger:      s.logger,
+	})
 	s.schedCfg = sched.DefaultSchedulerConfig()
 	s.dialer = link.NewDialer(link.DialConfig{
 		PSK:       cfg.Password,
@@ -199,6 +197,7 @@ func (s *Session) getConnectTimeout() time.Duration {
 func (s *Session) SetLogger(l *slog.Logger) {
 	if l != nil {
 		s.logger = l
+		s.pres.setLogger(l)
 	}
 }
 
@@ -214,7 +213,7 @@ func (s *Session) wireNode(n *Node, ip uint16) {
 	n.SetDomain(s.config.Domain)
 	n.SetLogger(s.logger)
 	n.SetTrace(s.trace)
-	n.SetPresenceHandler(s.dispatchPresence)
+	n.SetPresenceHandler(s.pres.dispatch)
 }
 
 // GetState 返回当前 Session 状态（lock-free）
@@ -382,142 +381,33 @@ func (s *Session) GetNode() *Node {
 // 重连中调用返回 ErrSessionDisconnected，但意图已记录，重连后仍会生效。
 func (s *Session) Watch(timeout time.Duration, domains ...string) ([]packet.PresenceState, error) {
 	s.ensureServing()
-
 	if len(domains) == 0 {
 		return nil, ErrEmptyWatchDomains
 	}
-	s.presenceMu.Lock()
-	for _, d := range domains {
-		s.watched[d] = struct{}{}
-	}
-	s.presenceMu.Unlock()
-
-	n, err := s.waitNode()
-	if err != nil {
-		return nil, err
-	}
-	states, err := n.Watch(timeout, domains...)
-	if err != nil {
-		return nil, err
-	}
-	s.applyPresenceSnapshot(states)
-	return states, nil
+	return s.pres.watch(timeout, domains...)
 }
 
 // Unwatch 取消对一组域名的订阅，并将其从本地视图中移除。
 // 离线时调用仅删除订阅意图，返回 ErrSessionDisconnected。
 func (s *Session) Unwatch(timeout time.Duration, domains ...string) error {
-	s.presenceMu.Lock()
-	for _, d := range domains {
-		delete(s.watched, d)
-	}
-	s.presenceMu.Unlock()
-
-	s.mu.RLock()
-	n := s.node
-	s.mu.RUnlock()
-	if n == nil {
-		return ErrSessionDisconnected
-	}
-	if err := n.Unwatch(timeout, domains...); err != nil {
-		return err
-	}
-	s.view.remove(domains...)
-	return nil
+	return s.pres.unwatch(timeout, domains...)
 }
 
 // SetPresenceHandler 设置 presence 事件回调，可在运行期间替换。
 // 回调在 dispatcher 的 cmd goroutine 中同步执行，不得阻塞。
 func (s *Session) SetPresenceHandler(fn func(packet.PresenceEvent)) {
-	s.presenceMu.Lock()
-	s.handler = fn
-	s.presenceMu.Unlock()
+	s.pres.setHandler(fn)
 }
 
 // GetPresence 返回指定域名的本地 presence 状态副本。
 // 副本由 Watch 快照与后续事件增量维护，跨重连存活（重连后用新快照 reconcile）。
 func (s *Session) GetPresence(domain string) (packet.PresenceState, bool) {
-	return s.view.get(domain)
+	return s.pres.get(domain)
 }
 
 // ListPresence 返回本地 presence 状态副本的全集。
 func (s *Session) ListPresence() []packet.PresenceState {
-	return s.view.list()
-}
-
-// dispatchPresence 接收当前 Node 推送的 presence 事件：
-// 先维护 Session 级视图（stale 丢弃、缺口触发重同步），再投递给用户 handler。
-func (s *Session) dispatchPresence(ev packet.PresenceEvent) {
-	applied, gap := s.view.applyEvent(ev)
-	if gap {
-		s.logger.Warn("presence event gap detected, resync", "domain", ev.Domain, "version", ev.Version)
-		go s.resyncPresence(ev.Domain)
-		return
-	}
-	if !applied {
-		return
-	}
-	s.presenceMu.RLock()
-	fn := s.handler
-	s.presenceMu.RUnlock()
-	if fn != nil {
-		fn(ev)
-	}
-}
-
-// resyncPresence 通过当前 Node 对指定域名做一次 Watch 重同步（自愈兜底）。
-func (s *Session) resyncPresence(domain string) {
-	s.mu.RLock()
-	n := s.node
-	s.mu.RUnlock()
-	if n == nil {
-		return
-	}
-	states, err := n.Watch(time.Second*5, domain)
-	if err != nil {
-		s.logger.Warn("presence resync failed", "domain", domain, "error", err)
-		return
-	}
-	s.applyPresenceSnapshot(states)
-}
-
-// applyPresenceSnapshot 应用一次订阅快照。
-// 跨连接（epoch 变化）时使用权威重置：switcher 重启或离线条目淘汰会让
-// version 归零，此时必须接受更小的版本号。
-// 同一条连接内使用版本单调应用：快照与事件在线上有序，但 ACK 唤醒的
-// goroutine 可能晚于后续事件执行，强行重置会让已经应用的新事件回滚。
-func (s *Session) applyPresenceSnapshot(states []packet.PresenceState) {
-	epoch := s.epoch.Load()
-	s.presenceMu.Lock()
-	if s.viewEpoch != epoch {
-		s.view.resetSnapshot(states)
-		s.viewEpoch = epoch
-	} else {
-		s.view.applySnapshot(states)
-	}
-	s.presenceMu.Unlock()
-}
-
-// resubscribePresence 在重连成功后恢复全部订阅意图，
-// 并用返回的快照 reconcile Session 级视图。失败仅记日志，不影响重连流程。
-// 快照以权威重置语义应用：version 回退只可能来自 switcher 重启或离线条目淘汰，
-// 此时新快照就是当前真相，必须覆盖旧视图而不是按版本丢弃。
-func (s *Session) resubscribePresence(n *Node) {
-	s.presenceMu.RLock()
-	domains := make([]string, 0, len(s.watched))
-	for d := range s.watched {
-		domains = append(domains, d)
-	}
-	s.presenceMu.RUnlock()
-	if len(domains) == 0 {
-		return
-	}
-	states, err := n.Watch(time.Second*5, domains...)
-	if err != nil {
-		s.logger.Warn("presence resubscribe failed", "domains", domains, "error", err)
-		return
-	}
-	s.applyPresenceSnapshot(states)
+	return s.pres.list()
 }
 
 func (s *Session) ensureServing() {
@@ -677,7 +567,7 @@ func (s *Session) Serve() error {
 		close(ready)                   // 状态就绪后再唤醒等待者，保证 WaitReady 返回时已 Online
 		s.onceReady.Do(func() { close(s.firstReady) })
 
-		go s.resubscribePresence(node)
+		go s.pres.onNodeOnline(node)
 
 		serveErr := node.Serve() // 阻塞直到断线
 
