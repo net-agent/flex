@@ -85,49 +85,19 @@ func (w *Watcher) subscribe(op byte, timeout time.Duration, domains ...string) (
 		return nil, ErrTooManyDomains
 	}
 
-	port, err := w.portm.Allocate()
-	if err != nil {
-		w.host.tracePortExhausted("watcher", err) // watcher 使用独立的端口池
-		return nil, err
-	}
-	defer w.portm.Release(port)
-
-	ch, err := w.pending.Register(port)
-	if err != nil {
-		return nil, err
-	}
-	defer w.pending.Remove(port)
-
 	req := packet.SubscribeRequest{Op: op, Domains: domains}
-	f, err := wire.NewControl(
-		wire.CmdSubscribePresence,
-		wire.Addr{IP: w.host.GetIP(), Port: port},
-		wire.SwitcherAddr,
-		req.Encode(),
-	)
-	if err != nil {
-		return nil, err
-	}
-	if err = w.host.SendFrame(f); err != nil {
-		atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-		return nil, err
-	}
-
-	select {
-	case res, ok := <-ch:
-		if !ok {
+	return controlRoundTrip(w.host, w.portm, &w.pending, controlRequest{
+		cmd:     wire.CmdSubscribePresence,
+		dst:     wire.SwitcherAddr,
+		payload: req.Encode(),
+		timeout: timeout,
+	}, controlPolicy{
+		poolName:   "watcher", // watcher 使用独立的端口池
+		timeoutErr: ErrWatchTimeout,
+		onFailure: func(callStage) {
 			atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-			return nil, ErrWatchTimeout
-		}
-		if res.Err != nil {
-			atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-			return nil, res.Err
-		}
-		return res.Val, nil
-	case <-time.After(timeout):
-		atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-		return nil, ErrWatchTimeout
-	}
+		},
+	})
 }
 
 // handleAckFrame handles a subscribe ACK. It is a control-lane handler.
