@@ -36,7 +36,7 @@ func TestSessionFrameTapLifecycle(t *testing.T) {
 	})
 
 	serveErr := make(chan error, 1)
-	s.ensureServing()
+	s.conn.enable()
 	go func() { serveErr <- s.Serve() }()
 	t.Cleanup(func() {
 		s.Close()
@@ -132,7 +132,7 @@ func TestSessionWatchUnwatchErrorPassThrough(t *testing.T) {
 	s.SetLogger(slog.New(slog.DiscardHandler))
 
 	serveErr := make(chan error, 1)
-	s.ensureServing()
+	s.conn.enable()
 	go func() { serveErr <- s.Serve() }()
 	t.Cleanup(func() {
 		s.Close()
@@ -168,7 +168,7 @@ func TestSessionResyncPresenceSnapshot(t *testing.T) {
 	s.SetLogger(slog.New(slog.DiscardHandler))
 
 	serveErr := make(chan error, 1)
-	s.ensureServing()
+	s.conn.enable()
 	go func() { serveErr <- s.Serve() }()
 	t.Cleanup(func() {
 		s.Close()
@@ -214,9 +214,9 @@ func TestSessionResyncPresenceFailure(t *testing.T) {
 
 	n := New(nil) // no link: the resync Watch fails
 	t.Cleanup(func() { _ = n.Close() })
-	s.mu.Lock()
-	s.node = n
-	s.mu.Unlock()
+	s.conn.mu.Lock()
+	s.conn.node = n
+	s.conn.mu.Unlock()
 
 	s.pres.resync("target")
 
@@ -257,7 +257,7 @@ func TestSessionServeBackoffDoubles(t *testing.T) {
 			return nil, errors.New("boom")
 		}, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()
@@ -296,7 +296,7 @@ func TestSessionServeNilConnectorResult(t *testing.T) {
 			return nil, nil
 		}, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()
@@ -330,7 +330,7 @@ func TestSessionServeHandshakeFailureBackoff(t *testing.T) {
 			return failingTransportConn{}, nil
 		}, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()
@@ -402,7 +402,7 @@ func TestSessionServeBackoffResetsAfterSuccessfulConnect(t *testing.T) {
 
 		s := NewSession(connector, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()

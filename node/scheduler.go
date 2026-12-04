@@ -52,11 +52,5 @@ func (c SchedulerConfig) toInternal() sched.SchedulerConfig {
 // SetSchedulerConfig selects the FairConn policy used by the Node rebuilt after
 // each connect/reconnect. Must be called before Serve.
 func (s *Session) SetSchedulerConfig(cfg SchedulerConfig) {
-	internal := cfg.toInternal()
-	s.schedMu.Lock()
-	s.schedCfg = internal
-	s.schedMu.Unlock()
-	if s.dialer != nil {
-		s.dialer.SetSchedulerConfig(internal)
-	}
+	s.conn.setSchedulerConfig(cfg)
 }

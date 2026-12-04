@@ -7,9 +7,9 @@ import (
 )
 
 func schedulerConfig(s *Session) sched.SchedulerConfig {
-	s.schedMu.RLock()
-	defer s.schedMu.RUnlock()
-	return s.schedCfg
+	s.conn.schedMu.RLock()
+	defer s.conn.schedMu.RUnlock()
+	return s.conn.schedCfg
 }
 
 func TestSessionSchedulerConfig(t *testing.T) {
