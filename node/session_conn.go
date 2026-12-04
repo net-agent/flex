@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/net-agent/flex/v4/link"
-	"github.com/net-agent/flex/v4/packet"
 )
 
 // connHooks 由 Session 装配时注入；连接生命周期只负责调用时机。
@@ -279,6 +277,15 @@ func (m *connManager) setFrameTap(fn link.FrameTap) {
 
 // serve 是 Session.Serve 的实现：重连循环 + Node 安装/关闭。
 // 状态流转与用户可见语义见 Session.Serve。
+// 重连退避：从 initialBackoff 开始翻倍，封顶 maxBackoff。
+const (
+	initialBackoff = time.Second
+	maxBackoff     = 30 * time.Second
+)
+
+// serve 是 Session.Serve 的实现：等待首次使用触发，然后循环执行一次次的
+// 连接尝试。单次尝试的全部临时状态（conn/lnk/ip/node）由 connAttempt 持有，
+// 状态流转与用户可见语义见 Session.Serve。
 func (m *connManager) serve() error {
 	m.setState(SessionIdle, nil) // ★ 已进入 Serve loop，等待首次触发
 
@@ -291,135 +298,66 @@ func (m *connManager) serve() error {
 
 	m.setState(SessionConnecting, nil) // ★ 触发连接：Idle → Connecting
 
-	backoff := time.Second
-
+	backoff := initialBackoff
 	for {
-		select {
-		case <-m.done:
+		attempt := &connAttempt{m: m, backoff: backoff}
+		next, stop := attempt.run()
+		if stop {
 			return nil
-		default:
 		}
-
-		var (
-			conn packet.Conn
-			err  error
-		)
-		if m.connectorCtx != nil {
-			conn, err = m.connectorCtx(m.ctx)
-		} else {
-			conn, err = m.connector()
-		}
-		if err == nil && conn == nil {
-			err = errors.New("connector returned nil connection")
-		}
-		if err != nil {
-			if m.ctx.Err() != nil {
-				// Close 取消了正在进行的连接，属于正常退出
-				return nil
-			}
-			m.logger.Warn("connect failed", "error", err, "retry_in", backoff)
-			m.setState(SessionConnecting, err) // 状态不变，仅更新 lastErr
-			select {
-			case <-m.done:
-				return nil
-			case <-time.After(backoff):
-			}
-			backoff = min(backoff*2, 30*time.Second)
-			continue
-		}
-
-		// 连接建立后，若 Close 已发生则不得继续占用该连接
-		select {
-		case <-m.done:
-			conn.Close()
-			return nil
-		default:
-		}
-
-		// 握手是可能阻塞 10s 的 IO：用 watcher 在 Close 时主动关连接，
-		// 使 Dial 立即返回，而不是让 Serve 卡到握手超时。
-		handshakeDone := make(chan struct{})
-		go func() {
-			select {
-			case <-m.done:
-				conn.Close()
-			case <-handshakeDone:
-			}
-		}()
-		lnk, ip, err := m.dialer.Dial(transportFor(conn))
-		close(handshakeDone)
-		if err != nil {
-			conn.Close()
-			if m.ctx.Err() != nil {
-				return nil
-			}
-			m.logger.Warn("handshake failed", "error", err, "retry_in", backoff)
-			m.setState(SessionConnecting, err) // 状态不变，仅更新 lastErr
-			select {
-			case <-m.done:
-				return nil
-			case <-time.After(backoff):
-			}
-			backoff = min(backoff*2, 30*time.Second)
-			continue
-		}
-
-		node, err := newNodeWithLink(lnk, 1000, 0xFFFF, DefaultHeartbeatInterval)
-		if err != nil {
-			conn.Close()
-			m.logger.Warn("create node failed", "error", err)
-			select {
-			case <-m.done:
-				return nil
-			case <-time.After(backoff):
-			}
-			backoff = min(backoff*2, 30*time.Second)
-			continue
-		}
-		if p := m.frameTap.Load(); p != nil {
-			node.Link().SetFrameTap(*p)
-		}
-		m.hooks.configureNode(node, ip)
-
-		backoff = time.Second // 连接成功，重置退避
-
-		// 安装 node 与 Close 必须在同一临界区判定：
-		// 否则 Close 后仍可能装入一个无人关闭的 Node，直到对端断线才释放。
-		m.mu.Lock()
-		select {
-		case <-m.done:
-			m.mu.Unlock()
-			node.Close()
-			return nil
-		default:
-		}
-		m.node = node
-		// 新连接代数：下一次快照应用走权威重置路径
-		m.epoch.Add(1)
-		m.listeners.attachAll(node, m.logger)
-		ready := m.ready
-		m.mu.Unlock()
-
-		m.setState(SessionOnline, nil) // ★ 触发回调：Connecting → Online
-		close(ready)                   // 状态就绪后再唤醒等待者，保证 WaitReady 返回时已 Online
-		m.onceReady.Do(func() { close(m.firstReady) })
-
-		if m.hooks.onOnline != nil {
-			go m.hooks.onOnline(node)
-		}
-
-		serveErr := node.Serve() // 阻塞直到断线
-
-		m.mu.Lock()
-		m.node = nil
-		m.ready = make(chan struct{}) // 为下一轮重连准备新的 ready channel
-		m.mu.Unlock()
-
-		m.reconnects.Add(1)
-		m.setState(SessionConnecting, serveErr) // ★ 触发回调：Online → Connecting
-
-		m.logger.Warn("node disconnected, reconnecting...", "error", serveErr)
+		backoff = next
 	}
+}
+
+// stopped 报告 Session 是否已关闭。
+func (m *connManager) stopped() bool {
+	select {
+	case <-m.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// serveNode 在 conn.mu 下安装 Node、重放监听，然后运行到断线。
+// 返回 false 表示安装前 Session 已关闭，调用方负责关闭 node。
+func (m *connManager) serveNode(node *Node) bool {
+	// 安装 node 与 Close 必须在同一临界区判定：
+	// 否则 Close 后仍可能装入一个无人关闭的 Node，直到对端断线才释放。
+	m.mu.Lock()
+	select {
+	case <-m.done:
+		m.mu.Unlock()
+		return false
+	default:
+	}
+	m.node = node
+	// 新连接代数：下一次快照应用走权威重置路径
+	m.epoch.Add(1)
+	m.listeners.attachAll(node, m.logger)
+	ready := m.ready
+	m.mu.Unlock()
+
+	m.setState(SessionOnline, nil) // ★ 触发回调：Connecting → Online
+	close(ready)                   // 状态就绪后再唤醒等待者，保证 WaitReady 返回时已 Online
+	m.onceReady.Do(func() { close(m.firstReady) })
+
+	if m.hooks.onOnline != nil {
+		go m.hooks.onOnline(node)
+	}
+
+	serveErr := node.Serve() // 阻塞直到断线
+
+	m.mu.Lock()
+	m.node = nil
+	m.ready = make(chan struct{}) // 为下一轮重连准备新的 ready channel
+	m.mu.Unlock()
+
+	m.reconnects.Add(1)
+	m.setState(SessionConnecting, serveErr) // ★ 触发回调：Online → Connecting
+
+	m.logger.Warn("node disconnected, reconnecting...", "error", serveErr)
+	return true
 }
 
 func (m *connManager) close() error {

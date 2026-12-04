@@ -103,8 +103,9 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
   发送控制帧 → 等待应答/超时/拒绝 → 释放端口（dial 成功后端口所有权转给 stream）。
 - `Stream` 用 `stream.Endpoint` 发送 data/ack/close；接收队列持有 `*wire.Frame`，大包零拷贝、小包合并。
 - `Session` 是 Node 之上的重连层，拆为三个单元：
-  - `connManager`：连接/握手/退避/当前 Node/冷启动门控/链路配置；`mu` 同时保护 `node`/`ready`/`listeners`，
-    保证 Node 安装与关闭、监听重放与注册互斥；
+  - `connManager`：退避循环/当前 Node/冷启动门控/链路配置/状态迁移；`mu` 同时保护 `node`/`ready`/`listeners`，
+    保证 Node 安装与关闭、监听重放与注册互斥；单次尝试由内部的 `connAttempt` 承载
+    （连接 → 握手 → 建 Node → 交给 connManager 安装并运行）；
   - `listenerSet`：跨重连存活的端口监听意图与 bridge（方法在 `connManager.mu` 下调用）；
   - `presenceState`：跨重连存活的订阅意图、本地视图与 epoch reconcile。
   详见 [node 审阅地图](node_review_map_zh.md)。

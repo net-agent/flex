@@ -25,7 +25,8 @@
 // # Session layout
 //
 //	session.go            Session facade and wiring
-//	session_conn.go       connManager: connector, handshake, backoff, Node lifecycle
+//	session_conn.go       connManager: backoff loop and current-Node state
+//	session_attempt.go    connAttempt: one attempt (dial, handshake, Node, install)
 //	session_listener.go   listenerSet: listener intents survive reconnects
 //	session_presence.go   presenceState: subscriptions survive reconnects
 //

@@ -40,7 +40,7 @@ link.Link（一条物理连接：握手/加密/公平写）
 | 6 | `node/pinger.go` + `node/watcher.go` | 控制面两个 RPC 的请求与应答处理 |
 | 7 | `node/presence_view.go` | 版本单调、缺口检测、权威重置的语义 |
 | 8 | `node/observe.go` | `Inspect`/`Trace`/失败计数器的数据来源 |
-| 9 | `node/session.go` → `session_conn.go` → `session_listener.go` → `session_presence.go` | 重连时哪些状态保留、哪些重建 |
+| 9 | `node/session.go` → `session_conn.go` → `session_attempt.go` → `session_listener.go` → `session_presence.go` | 重连时哪些状态保留、哪些重建 |
 
 ## 3. Node 组件地图
 
@@ -67,7 +67,8 @@ link.Link（一条物理连接：握手/加密/公平写）
 | 单元 | 文件 | 拥有 | 锁 | goroutine |
 |---|---|---|---|---|
 | `Session` | `session.go` | 仅两个指针：`conn`、`pres`；公开 API 门面与装配 | 无自有锁 | 无 |
-| `connManager` | `session_conn.go` | connector、握手、退避、当前 `node`、`ready`/`firstReady`、`trigger`、`done`、state/lastErr/reconnects、epoch、link 配置、`listenerSet` | `schedMu`、`mu` | `serve` 循环、每次握手的看护协程、每次重连的 `onOnline` |
+| `connManager` | `session_conn.go` | 退避循环、当前 `node`、`ready`/`firstReady`、`trigger`/`done`、state/lastErr/reconnects、epoch、link 配置、`listenerSet` | `schedMu`、`mu` | `serve` 循环、每次重连的 `onOnline` |
+| `connAttempt` | `session_attempt.go` | 一次连接尝试的临时资源：`conn`/`lnk`/`ip`/`node`，以及连接→握手→建 Node 的阶段 | 无自有锁（serve goroutine 独占） | 每次握手的看护协程 |
 | `listenerSet` | `session_listener.go` | `map[port]*SessionListener`、`bridge` | **无自有锁**：方法约定在 `connManager.mu` 下调用 | 每个 listener × 每个 Node 一个 `bridge` |
 | `presenceState` | `session_presence.go` | `watched`、`handler`、`view`、`viewEpoch`、`resyncing` | `mu` | gap 时 `resync`（按域名去重） |
 
@@ -100,7 +101,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | `StreamHub.scheduleStreamCleanup` 的 `AfterFunc` | 滞留期后清理 SID/端口并写历史 | 一次性触发 |
 | `Watcher.resync` | 单连接 presence gap 自愈 | 一次 Watch 结束 |
 | `connManager.serve`（调用方） | 连接/重连循环 | `Close` 或 done |
-| `connManager.serve` 内的握手看护 | `Close` 时中断阻塞握手 | 握手返回或 done |
+| `connAttempt.handshake` 的握手看护 | `Close` 时中断阻塞握手 | 握手返回或 done |
 | `connManager` 的 `onOnline` | 重连后 presence 重订阅 | 一次重订阅结束 |
 | `listenerSet.bridge` | Node Listener → SessionListener 转发 | Accept 错误 / listener 关闭 / session done |
 | `presenceState.resync` | 跨连接 presence gap 自愈 | 一次 Watch 结束（按域名去重） |
@@ -127,7 +128,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | 改关闭/滞留语义 | `streamhub.go` 的清理、`Node.Close` 顺序、`Session` 关闭、`observe` 的关闭历史、相关测试 |
 | 改端口分配 | `node.go` 的 `newNodeWithLink` 三个池、dialer/listen/streamhub/pinger/watcher 的使用、`Inspect` 的 `PortPools`、端口耗尽 Trace |
 | 改 presence | `presence_view.go` 语义、`watcher.go`（单连接）、`session_presence.go`（跨连接）、`switcher/presence.go`、`epoch` 使用点 |
-| 改重连行为 | `session_conn.go` 的 `serve`、冷启动 `waitNode`、listener 重放、`presenceState.onNodeOnline`、`session_test.go` 的状态机用例 |
+| 改重连行为 | `session_conn.go` 的 `serve`/`serveNode`、`session_attempt.go` 的 `connAttempt.run`、冷启动 `waitNode`、listener 重放、`presenceState.onNodeOnline`、`session_test.go` 的状态机用例 |
 | 改 Dispatcher lane | 两条 channel 的容量与发送点、`stop()` 竞态、旧注册 API 的转换路径、frame 所有权注释 |
 | 加配置 setter | `Session` 门面、`connManager` 字段、`configureNode` 注入点（重连后仍生效）、文档的 "仅在 Serve 前调用" 说明 |
 
