@@ -9,6 +9,7 @@ import (
 
 	domainpkg "github.com/net-agent/flex/v4/internal/domain"
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 )
 
@@ -23,7 +24,7 @@ var (
 
 type contextRegistry struct {
 	ipm      *idpool.Pool
-	logger   *slog.Logger
+	logger   *logging.Logger
 	presence *presenceCenter
 
 	// domainPingTimeout 是域名抢占前对旧持有者做存活探测的超时。
@@ -41,12 +42,9 @@ type contextRegistry struct {
 }
 
 func newContextRegistry(ipm *idpool.Pool, logger *slog.Logger, presence *presenceCenter) *contextRegistry {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &contextRegistry{
 		ipm:               ipm,
-		logger:            logger,
+		logger:            logging.From(logger),
 		presence:          presence,
 		domainPingTimeout: 3 * time.Second,
 		domainIndex:       make(map[string]*Context),
@@ -57,7 +55,7 @@ func newContextRegistry(ipm *idpool.Pool, logger *slog.Logger, presence *presenc
 func (r *contextRegistry) attach(ctx *Context) error {
 	normalized, err := domainpkg.Normalize(ctx.Domain)
 	if err != nil {
-		r.logger.Warn("attach failed: invalid domain", "ctx_id", ctx.id, "domain", ctx.Domain)
+		r.logger.Event(slog.LevelDebug, string(EvAttachRejected), "attach failed: invalid domain", "reason", "invalid_domain", "ctx_id", ctx.id, "domain", logging.Field(ctx.Domain))
 		return err
 	}
 	ctx.Domain = normalized
@@ -69,7 +67,7 @@ func (r *contextRegistry) attach(ctx *Context) error {
 	r.domainMu.Unlock()
 	if occupied != nil && occupied != ctx {
 		if _, err := occupied.ping(r.domainPingTimeout); err == nil {
-			r.logger.Warn("attach failed: replace domain failed", "ctx_id", ctx.id, "domain", ctx.Domain)
+			r.logger.Event(slog.LevelInfo, string(EvAttachRejected), "attach failed: replace domain failed", "reason", "domain_in_use", "ctx_id", ctx.id, "domain", logging.Field(ctx.Domain))
 			return errReplaceDomainFailed
 		}
 	}
@@ -87,14 +85,14 @@ func (r *contextRegistry) attach(ctx *Context) error {
 	if current != nil && current != occupied {
 		// ping 期间域名已被第三方接管：放弃本次 attach，交由上层重连。
 		r.domainMu.Unlock()
-		r.logger.Warn("attach failed: domain taken during probe", "ctx_id", ctx.id, "domain", ctx.Domain)
+		r.logger.Event(slog.LevelWarn, string(EvAttachRejected), "attach failed: domain taken during probe", "reason", "domain_taken", "ctx_id", ctx.id, "domain", logging.Field(ctx.Domain))
 		return errReplaceDomainFailed
 	}
 
 	lease, err := r.ipm.Acquire()
 	if err != nil {
 		r.domainMu.Unlock()
-		r.logger.Warn("attach failed: IP exhausted", "ctx_id", ctx.id, "domain", ctx.Domain, "error", err)
+		r.logger.Event(slog.LevelError, string(EvIPPoolExhausted), "attach failed: IP exhausted", "reason", "ip_exhausted", "ctx_id", ctx.id, "domain", logging.Field(ctx.Domain), "error", err)
 		return errGetFreeContextIPFailed
 	}
 
@@ -103,7 +101,7 @@ func (r *contextRegistry) attach(ctx *Context) error {
 		r.ipMu.Unlock()
 		r.domainMu.Unlock()
 		lease.Release()
-		r.logger.Warn("attach failed: IP conflict", "ctx_id", ctx.id, "domain", ctx.Domain, "ip", lease.ID())
+		r.logger.Event(slog.LevelError, string(EvInvariant), "attach failed: IP conflict", "reason", "ip_conflict", "ctx_id", ctx.id, "domain", logging.Field(ctx.Domain), "ip", lease.ID())
 		return errContextIPExist
 	}
 	ctx.IP = lease.ID()
@@ -118,14 +116,17 @@ func (r *contextRegistry) attach(ctx *Context) error {
 
 	if current != nil {
 		// 旧持有者已被替换：先广播下线，再从索引/池中摘除（detach 幂等）。
+		current.setCloseReason("domain_replaced")
 		r.presence.emitOffline(current.Domain, current.IP, current.Mac)
-		r.logger.Info("domain replaced", "domain", ctx.Domain, "old_ctx_id", current.id, "new_ctx_id", ctx.id)
+		r.logger.Event(slog.LevelInfo, string(EvDomainTakeover), "domain replaced",
+			"domain", ctx.Domain,
+			"old_ctx_id", current.id, "new_ctx_id", ctx.id,
+			"old_ip", current.IP, "new_ip", ctx.IP)
 		r.detach(current)
 	}
 
 	r.appendRecord(ctx)
 	r.presence.emitOnline(ctx.Domain, ctx.IP, ctx.Mac)
-	r.logger.Info("context attached", "ctx_id", ctx.id, "domain", ctx.Domain, "ip", ctx.IP, "mac", ctx.Mac)
 	return nil
 }
 
@@ -162,9 +163,6 @@ func (r *contextRegistry) detach(ctx *Context) {
 	// 租约释放幂等：域名替换与连接断开两条路径都可能走到这里，
 	// 重复释放不会把已重新分配给其他节点的同号 IP 归还池子。
 	ctx.ipLease.Release()
-
-	duration := ctx.DetachTime.Sub(ctx.AttachTime)
-	r.logger.Info("context detached", "ctx_id", ctx.id, "domain", ctx.Domain, "duration", duration)
 }
 
 func (r *contextRegistry) lookupByDomain(domain string) (*Context, error) {

@@ -1,9 +1,13 @@
 package node
 
 import (
+	"context"
 	"errors"
+	"log/slog"
+	"net"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/packet"
 )
@@ -14,6 +18,8 @@ import (
 type connAttempt struct {
 	m       *connManager
 	backoff time.Duration
+	attempt int64
+	started time.Time
 
 	conn packet.Conn
 	lnk  *link.Link
@@ -28,8 +34,20 @@ func (a *connAttempt) run() (next time.Duration, stop bool) {
 		return 0, true
 	}
 
+	a.attempt = a.m.attempts.Add(1)
+	a.started = time.Now()
+	reason := "initial"
+	switch {
+	case a.m.reconnects.Load() > 0:
+		reason = "reconnect"
+	case a.attempt > 1:
+		reason = "retry"
+	}
+	a.m.logAt(slog.LevelDebug, logging.ScopeSession, moduleSession, evSessionConnecting, "connecting",
+		"attempt", a.attempt, "reason", reason)
+
 	if err := a.connect(); err != nil {
-		return a.retry("connect failed", err)
+		return a.retry("connect failed", "connect", err)
 	}
 	// 连接建立后，若 Close 已发生则不得继续占用该连接。
 	if a.m.stopped() {
@@ -38,15 +56,15 @@ func (a *connAttempt) run() (next time.Duration, stop bool) {
 	}
 
 	if err := a.handshake(); err != nil {
-		return a.retry("handshake failed", err)
+		return a.retry("handshake failed", "handshake", err)
 	}
 	if err := a.buildNode(); err != nil {
-		return a.retry("create node failed", err)
+		return a.retry("create node failed", "build_node", err)
 	}
 
 	// 握手成功后连接所有权已转交给 Link/Node，避免安装失败时误关。
 	a.conn = nil
-	if !a.m.serveNode(a.node) {
+	if !a.m.serveNode(a.node, a.attempt, a.started) {
 		a.node.Close()
 		return 0, true
 	}
@@ -105,13 +123,19 @@ func (a *connAttempt) buildNode() error {
 
 // retry 关闭失败连接（如有）、记录错误与状态、等待退避。
 // 返回下一轮退避时长；stop 表示 Session 已关闭。
-func (a *connAttempt) retry(msg string, err error) (next time.Duration, stop bool) {
+func (a *connAttempt) retry(msg string, stage string, err error) (next time.Duration, stop bool) {
 	a.closeConn()
 	if a.m.ctx.Err() != nil {
 		// Close 取消了正在进行的连接，属于正常退出
 		return 0, true
 	}
-	a.m.logger.Warn(msg, "error", err, "retry_in", a.backoff)
+	a.m.logAt(slog.LevelWarn, logging.ScopeSession, moduleSession, evConnectFailed, msg,
+		"attempt", a.attempt,
+		"stage", stage,
+		"reason", connectFailureReason(stage, err),
+		"retry_in_ms", a.backoff.Milliseconds(),
+		"elapsed_ms", time.Since(a.started).Milliseconds(),
+		"error", err)
 	a.m.setState(SessionConnecting, err) // 状态不变，仅更新 lastErr
 	select {
 	case <-a.m.done:
@@ -119,6 +143,44 @@ func (a *connAttempt) retry(msg string, err error) (next time.Duration, stop boo
 	case <-time.After(a.backoff):
 	}
 	return min(a.backoff*2, maxBackoff), false
+}
+
+// connectFailureReason classifies the failure so dashboards can distinguish
+// transport errors from handshake rejection/version/replay failures without
+// parsing error strings.
+func connectFailureReason(stage string, err error) string {
+	switch {
+	case err == nil:
+		return "unknown"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, link.ErrHandshakeVersion):
+		return "version"
+	case errors.Is(err, link.ErrHandshakeReplay):
+		return "replay"
+	case errors.Is(err, link.ErrHandshakeRejected):
+		return "rejected"
+	}
+	if stage == "connect" {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			return "dns"
+		}
+		var opErr *net.OpError
+		if errors.As(err, &opErr) {
+			if opErr.Timeout() {
+				return "timeout"
+			}
+			return "transport"
+		}
+		return "connect_error"
+	}
+	if stage == "handshake" {
+		return "handshake_error"
+	}
+	return stage + "_error"
 }
 
 func (a *connAttempt) closeConn() {

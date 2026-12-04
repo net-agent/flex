@@ -3,12 +3,14 @@ package node
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/stream"
@@ -29,6 +31,13 @@ type Dialer struct {
 	portm   *idpool.Pool
 	timeout time.Duration
 	pending pending.Requests[*stream.Stream]
+
+	// ackErrGate samples Complete failures for an unsolicited ACK (for example
+	// after the Dial caller timed out and released its port). attachGate samples
+	// duplicate-SID attach failures. Both are peer-drivable at frame rate, so
+	// each emits at most one Warn per second and reports the suppressed count.
+	ackErrGate logging.Gate
+	attachGate logging.Gate
 }
 
 func newDialer(host *Node, portm *idpool.Pool) *Dialer {
@@ -55,7 +64,7 @@ func (d *Dialer) Dial(addr string) (*stream.Stream, error) {
 
 // DialDomain 通过 domain 信息进行 dial
 func (d *Dialer) DialDomain(domain string, port uint16) (*stream.Stream, error) {
-	if domain == d.host.domain || domain == "local" || domain == "localhost" {
+	if domain == d.host.GetDomain() || domain == "local" || domain == "localhost" {
 		return d.DialIP(d.host.GetIP(), port)
 	}
 
@@ -68,7 +77,7 @@ func (d *Dialer) DialIP(ip, port uint16) (*stream.Stream, error) {
 	req := packet.OpenStreamRequest{WindowSize: uint32(d.host.effectiveWindowSize())}
 	remoteDomain := fmt.Sprintf("%v", ip)
 	if ip == d.host.ip {
-		remoteDomain = d.host.domain
+		remoteDomain = d.host.GetDomain()
 	}
 	return d.dialPayload(wire.Addr{IP: ip, Port: port}, req.Encode(), remoteDomain)
 }
@@ -82,16 +91,41 @@ func (d *Dialer) dialPayload(dst wire.Addr, payload []byte, remoteDomain string)
 		timeout: d.timeout,
 	}, controlPolicy{
 		poolName:   "shared", // dialer/listenHub/streamHub 共用一个端口池
+		module:     moduleDialer,
+		op:         "dial",
 		timeoutErr: ErrWaitResponseTimeout,
 		writeErr:   ErrWriteDialPbufFailed,
 		keepPort:   true, // 成功后端口所有权转移给 stream
 		onFailure:  d.countFailure,
 	})
 	if err != nil {
+		d.logDialFailure(dst, remoteDomain, err)
 		return nil, err
 	}
 	s.SetRemoteDomain(remoteDomain)
 	return s, nil
+}
+
+// logDialFailure records a synchronous Dial failure at Debug level: the caller
+// already receives the error, so this is for diagnostics rather than paging.
+// The stream scope starts only once the OpenStream ACK attaches a stream.
+func (d *Dialer) logDialFailure(dst wire.Addr, remoteDomain string, err error) {
+	reason := "rejected"
+	switch {
+	case errors.Is(err, ErrWaitResponseTimeout):
+		reason = "timeout"
+	case errors.Is(err, ErrWriteDialPbufFailed):
+		reason = "write_failed"
+	case errors.Is(err, ErrSidIsAttached):
+		reason = "sid_in_use"
+	}
+	d.host.logAt(slog.LevelDebug, logging.ScopeControl, moduleDialer, evDialFailed, "dial failed",
+		"reason", reason,
+		"remote_domain", logging.Field(remoteDomain),
+		"remote_vip", dst.IP,
+		"remote_port", dst.Port,
+		"timeout_ms", d.timeout.Milliseconds(),
+		"error", err)
 }
 
 // countFailure maps round-trip failure stages to the dial failure counters.
@@ -120,12 +154,16 @@ func (d *Dialer) handleAckOpenStreamFrame(f *wire.Frame) error {
 	defer f.Release()
 
 	evKey := f.Dst().Port
+	sidLabel := f.SID().String()
 	ack := packet.DecodeOpenStreamACK(f.Payload())
 
 	if !ack.OK {
+		// Nothing was attached yet: this is a failed control exchange, not a
+		// stream event.
 		err := d.pending.Complete(evKey, nil, errors.New(ack.Error))
 		if err != nil {
-			d.host.logger.Warn("dispatch ack-msg failed", "error", err)
+			d.logAckProtocolViolation(&d.ackErrGate, logging.ScopeControl, "dispatch ack-msg failed",
+				"ack_complete_failed", sidLabel, evKey, err)
 		}
 		return nil
 	}
@@ -134,17 +172,21 @@ func (d *Dialer) handleAckOpenStreamFrame(f *wire.Frame) error {
 
 	s := stream.NewDialStreamWithEndpoint(
 		d.host,
-		d.host.domain, f.Dst().IP, f.Dst().Port,
+		d.host.GetDomain(), f.Dst().IP, f.Dst().Port,
 		"", f.Src().IP, f.Src().Port,
 		negotiatedWindowSize,
 	)
 
-	err := d.host.streamHub.attachStream(s, f.SID().Uint64())
+	err := d.host.streamHub.attachStreamWithLabel(s, f.SID().Uint64(), sidLabel)
 	if err != nil {
-		d.host.logger.Warn("attach stream to node failed", "error", err)
+		// The stream was never attached, so both the attach failure and the
+		// waiter failure stay in the control scope.
+		d.logAckProtocolViolation(&d.attachGate, logging.ScopeControl, "attach stream to node failed",
+			"attach_failed", sidLabel, evKey, err)
 		err = d.pending.Complete(evKey, nil, err)
 		if err != nil {
-			d.host.logger.Warn("dispatch ack-err failed", "error", err)
+			d.logAckProtocolViolation(&d.ackErrGate, logging.ScopeControl, "dispatch ack-err failed",
+				"ack_complete_failed", sidLabel, evKey, err)
 		}
 		return nil
 	}
@@ -158,12 +200,36 @@ func (d *Dialer) handleAckOpenStreamFrame(f *wire.Frame) error {
 			s.SetBoundPort(0)
 			_ = s.CloseRead()
 			_ = s.CloseWrite()
-			d.host.logger.Warn("late open-stream ack discarded", "sid", f.SID().String())
+			d.host.logAt(slog.LevelDebug, logging.ScopeStream, moduleDialer, evLateAck, "late open-stream ack discarded",
+				"reason", "caller_gone",
+				"sid", logging.Field(sidLabel),
+				"port", evKey)
 			return nil
 		}
-		d.host.logger.Warn("dispatch ack failed", "error", err)
+		// The stream is attached by now: report it in the stream scope.
+		d.logAckProtocolViolation(&d.ackErrGate, logging.ScopeStream, "dispatch ack failed",
+			"ack_complete_failed", sidLabel, evKey, err)
 	}
 	return nil
+}
+
+// logAckProtocolViolation emits a sampled AckOpenStream protocol-anomaly Warn.
+// A peer can drive these paths at frame rate, so the gate allows one record per
+// second and reports how many were suppressed since the last one.
+func (d *Dialer) logAckProtocolViolation(gate *logging.Gate, scope logging.Scope, msg, reason, sid string, port uint16, err error) {
+	if !d.host.logEnabled(slog.LevelWarn) {
+		return
+	}
+	ok, suppressed := gate.Allow(time.Now(), time.Second)
+	if !ok {
+		return
+	}
+	d.host.logAt(slog.LevelWarn, scope, moduleDialer, evProtocolViolation, msg,
+		"reason", reason,
+		"sid", logging.Field(sid),
+		"port", port,
+		"suppressed", suppressed,
+		"error", err)
 }
 
 // parseAddress 对字符串地址进行解析

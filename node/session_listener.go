@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/stream"
 )
 
@@ -55,15 +56,24 @@ func (ls *listenerSet) add(port uint16, node *Node) (*SessionListener, error) {
 }
 
 // attachAll 在 Node 安装后重放全部监听意图。
-func (ls *listenerSet) attachAll(node *Node, logger *slog.Logger) {
+func (ls *listenerSet) attachAll(node *Node) {
 	for port, sl := range ls.listeners {
-		nl, err := node.Listen(port)
+		nl, err := node.listenHub.listen(port)
 		if err != nil {
-			logger.Warn("register listener failed", "port", port, "error", err)
+			node.logAt(slog.LevelError, logging.ScopeLink, moduleListen, evListenerLost, "register listener failed",
+				"port", port, "addr", listenerAddr(node, port), "error", err)
 			continue
 		}
 		go ls.bridge(sl, nl)
+		node.logAt(slog.LevelInfo, logging.ScopeLink, moduleListen, evListenerRegistered, "listener registered",
+			"port", port, "addr", nl.Addr().String(), "replay", true)
 	}
+}
+
+// listenerAddr formats the virtual address a listener is expected to serve on
+// this link; used when registration itself failed and no Listener exists.
+func listenerAddr(node *Node, port uint16) string {
+	return fmt.Sprintf("%v:%v", node.GetIP(), port)
 }
 
 // remove 删除监听意图；Node 在线时同时关闭底层 Listener。

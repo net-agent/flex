@@ -2,11 +2,13 @@ package node
 
 import (
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
@@ -93,6 +95,8 @@ func (w *Watcher) subscribe(op byte, timeout time.Duration, domains ...string) (
 		timeout: timeout,
 	}, controlPolicy{
 		poolName:   "watcher", // watcher 使用独立的端口池
+		module:     modulePresence,
+		op:         "watch",
 		timeoutErr: ErrWatchTimeout,
 		onFailure: func(callStage) {
 			atomic.AddInt64(&w.host.failures.WatchFailed, 1)
@@ -116,7 +120,9 @@ func (w *Watcher) handleNotifyFrame(f *wire.Frame) error {
 	ev := packet.DecodePresenceEvent(f.Payload())
 	applied, gap := w.view.applyEvent(ev)
 	if gap {
-		w.host.logger.Warn("presence event gap detected, resync", "domain", ev.Domain, "version", ev.Version)
+		w.host.logAt(slog.LevelWarn, logging.ScopeControl, moduleWatcher, evPresenceGap,
+			"presence event gap detected, resync",
+			"domain", logging.Field(ev.Domain), "version", ev.Version)
 		w.resync(ev.Domain)
 		return nil
 	}
@@ -138,7 +144,11 @@ func (w *Watcher) resync(domain string) {
 	go func() {
 		defer w.resyncing.Delete(domain)
 		if _, err := w.Watch(time.Second*5, domain); err != nil {
-			w.host.logger.Warn("presence resync failed", "domain", domain, "error", err)
+			w.host.logAt(slog.LevelWarn, logging.ScopeControl, moduleWatcher, evPresenceResyncFail,
+				"presence resync failed", "domain", logging.Field(domain), "error", err)
+			return
 		}
+		w.host.logAt(slog.LevelDebug, logging.ScopeControl, moduleWatcher, evPresenceResync,
+			"presence resync completed", "domain", logging.Field(domain))
 	}()
 }

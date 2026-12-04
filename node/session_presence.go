@@ -2,9 +2,11 @@ package node
 
 import (
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 )
 
@@ -13,7 +15,7 @@ type presenceDeps struct {
 	waitNode    func() (*Node, error) // 冷启动语义复用 Session.waitNode
 	currentNode func() *Node
 	epoch       func() uint64
-	logger      *slog.Logger
+	logger      *logging.Logger
 }
 
 // presenceState 维护 Session 级 presence 订阅意图与本地视图。
@@ -31,19 +33,22 @@ type presenceState struct {
 }
 
 func newPresenceState(deps presenceDeps) *presenceState {
+	if deps.logger == nil {
+		deps.logger = logging.From(slog.Default())
+	}
 	return &presenceState{
 		deps:    deps,
 		watched: make(map[string]struct{}),
 	}
 }
 
-func (p *presenceState) setLogger(l *slog.Logger) {
+func (p *presenceState) setLogger(l *logging.Logger) {
 	p.mu.Lock()
 	p.deps.logger = l
 	p.mu.Unlock()
 }
 
-func (p *presenceState) log() *slog.Logger {
+func (p *presenceState) log() *logging.Logger {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.deps.logger
@@ -109,7 +114,9 @@ func (p *presenceState) list() []packet.PresenceState {
 func (p *presenceState) dispatch(ev packet.PresenceEvent) {
 	applied, gap := p.view.applyEvent(ev)
 	if gap {
-		p.log().Warn("presence event gap detected, resync", "domain", ev.Domain, "version", ev.Version)
+		p.logAt(slog.LevelWarn, modulePresence, evPresenceGap,
+			"presence event gap detected, resync",
+			"domain", logging.Field(ev.Domain), "version", ev.Version)
 		go p.resync(ev.Domain)
 		return
 	}
@@ -132,10 +139,13 @@ func (p *presenceState) resync(domain string) {
 	}
 	states, err := n.Watch(time.Second*5, domain)
 	if err != nil {
-		p.log().Warn("presence resync failed", "domain", domain, "error", err)
+		p.logAt(slog.LevelWarn, modulePresence, evPresenceResyncFail,
+			"presence resync failed", "domain", logging.Field(domain), "error", err)
 		return
 	}
 	p.applySnapshot(states)
+	p.logAt(slog.LevelDebug, modulePresence, evPresenceResync,
+		"presence resync completed", "domain", logging.Field(domain))
 }
 
 // applySnapshot 应用一次订阅快照。
@@ -171,7 +181,11 @@ func (p *presenceState) onNodeOnline(n *Node) {
 	}
 	states, err := n.Watch(time.Second*5, domains...)
 	if err != nil {
-		p.log().Warn("presence resubscribe failed", "domains", domains, "error", err)
+		p.logAt(slog.LevelWarn, modulePresence, evPresenceResubFail,
+			"presence resubscribe failed",
+			"domain_count", len(domains),
+			"domains", logging.Field(strings.Join(domains, ",")),
+			"error", err)
 		return
 	}
 	p.applySnapshot(states)

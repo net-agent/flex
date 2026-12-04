@@ -87,11 +87,7 @@ func (a *SubscribeACK) Encode() []byte {
 		copy(buf[1:], a.Error)
 		return buf
 	}
-	n := 3
-	for _, s := range a.States {
-		n += len(s.Domain) + 1 + 1 + 2 + 8 + len(s.Mac) + 1
-	}
-	buf := make([]byte, n)
+	buf := make([]byte, a.EncodedSize())
 	// buf[0] 保持 0 表示 OK
 	binary.BigEndian.PutUint16(buf[1:3], uint16(len(a.States)))
 	off := 3
@@ -114,6 +110,25 @@ func (a *SubscribeACK) Encode() []byte {
 		off++
 	}
 	return buf
+}
+
+// EncodedSize returns the wire size of the ACK payload. Callers use it to
+// reject a subscription snapshot that cannot fit in one frame before applying
+// any state change.
+func (a *SubscribeACK) EncodedSize() int {
+	if !a.OK {
+		return 1 + len(a.Error)
+	}
+	n := 3
+	for _, s := range a.States {
+		n += s.EncodedSize()
+	}
+	return n
+}
+
+// EncodedSize returns the wire size of one PresenceState entry.
+func (s PresenceState) EncodedSize() int {
+	return len(s.Domain) + 1 + 1 + 2 + 8 + len(s.Mac) + 1
 }
 
 // DecodeSubscribeACK 解析 AckSubscribePresence 的 payload。

@@ -1,8 +1,11 @@
 package node
 
 import (
+	"log/slog"
 	"sync"
+	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -24,6 +27,12 @@ type Dispatcher struct {
 	cmdHandlers  map[byte]func(*packet.Buffer)
 	dataHandlers map[byte]func(*packet.Buffer)
 	host         *Node
+
+	// Per-lane, per-kind gates for peer-driven protocol noise.
+	cmdUnknownGate  logging.Gate
+	cmdHandlerGate  logging.Gate
+	dataUnknownGate logging.Gate
+	dataHandlerGate logging.Gate
 }
 
 type frameHandler func(*wire.Frame) error
@@ -105,7 +114,8 @@ func (d *Dispatcher) dispatchFrame(f *wire.Frame) error {
 	defer d.chanMut.RUnlock()
 
 	if !d.running {
-		d.host.logger.Warn("dispatch buffer on stopped node", "cmd", f.Cmd(), "header", f, "domain", d.host.domain)
+		d.host.logAt(slog.LevelDebug, logging.ScopeLink, moduleDispatcher, evFrameDropped, "dispatch buffer on stopped node",
+			"reason", "node_stopped", "cmd", f.Cmd().String(), "header", f.String())
 		f.Release()
 		return ErrNodeIsStopped
 	}
@@ -129,15 +139,18 @@ func (d *Dispatcher) dispatchFrame(f *wire.Frame) error {
 func (d *Dispatcher) processCmdChan() {
 	for f := range d.cmdChan {
 		cmd := f.Cmd()
+		src, dst := f.Src(), f.Dst()
 
 		// A custom legacy handler overrides the built-in frame handler.
 		if handler, ok := d.cmdHandlers[byte(cmd)]; ok {
 			b := frameToBuffer(f)
-			f.Release()
 			if b == nil {
-				d.host.logger.Warn("unexpected cmd", "cmd", cmd, "domain", d.host.domain)
+				d.logProtocolViolation(&d.cmdUnknownGate, slog.LevelDebug, "unexpected cmd",
+					"frame_conversion_failed", cmd, src, dst, nil)
+				f.Release()
 				continue
 			}
+			f.Release()
 			handler(b)
 			// 命令类处理器只做同步解析/就地应答，不保留 buffer 所有权。
 			packet.PutBuffer(b)
@@ -145,15 +158,17 @@ func (d *Dispatcher) processCmdChan() {
 		}
 
 		if handler, ok := d.frameCmdHandlers[cmd]; ok {
-			if err := handler(f); err != nil {
-				d.host.logger.Warn("frame cmd handler failed", "cmd", cmd, "error", err)
+			err := handler(f)
+			if err != nil {
+				d.logProtocolViolation(&d.cmdHandlerGate, slog.LevelWarn, "frame cmd handler failed",
+					"handler_failed", cmd, src, dst, err)
 			}
 			// Control frame handlers must not retain f.
 			f.Release()
 			continue
 		}
 
-		d.host.logger.Warn("unknown cmd", "cmd", cmd, "domain", d.host.domain)
+		d.logProtocolViolation(&d.cmdUnknownGate, slog.LevelWarn, "unknown cmd", "unknown_cmd", cmd, src, dst, nil)
 		f.Release()
 	}
 }
@@ -161,31 +176,60 @@ func (d *Dispatcher) processCmdChan() {
 func (d *Dispatcher) processDataChan() {
 	for f := range d.dataChan {
 		cmd := f.Cmd()
+		src, dst := f.Src(), f.Dst()
 
 		// A custom legacy handler overrides the built-in frame handler.
 		if handler, ok := d.dataHandlers[byte(cmd)]; ok {
 			b := frameToBuffer(f)
-			f.Release()
 			if b == nil {
-				d.host.logger.Warn("unexpected data cmd", "cmd", cmd, "domain", d.host.domain)
+				d.logProtocolViolation(&d.dataUnknownGate, slog.LevelDebug, "unexpected data cmd",
+					"frame_conversion_failed", cmd, src, dst, nil)
+				f.Release()
 				continue
 			}
+			f.Release()
 			handler(b)
 			packet.PutBuffer(b)
 			continue
 		}
 
 		if handler, ok := d.frameDataHandlers[cmd]; ok {
-			if err := handler(f); err != nil {
-				d.host.logger.Warn("frame data handler failed", "cmd", cmd, "error", err)
+			err := handler(f)
+			if err != nil {
+				d.logProtocolViolation(&d.dataHandlerGate, slog.LevelWarn, "frame data handler failed",
+					"handler_failed", cmd, src, dst, err)
 			}
 			// Data frame handlers take ownership of f.
 			continue
 		}
 
-		d.host.logger.Warn("unknown cmd", "cmd", cmd, "domain", d.host.domain)
+		d.logProtocolViolation(&d.dataUnknownGate, slog.LevelWarn, "unknown cmd", "unknown_cmd", cmd, src, dst, nil)
 		f.Release()
 	}
+}
+
+// logProtocolViolation emits a sampled protocol-anomaly record. The frame may
+// already be released by the handler, so callers pass the header fields they
+// captured before invoking the handler.
+func (d *Dispatcher) logProtocolViolation(gate *logging.Gate, level slog.Level, msg, reason string, cmd wire.Cmd, src, dst wire.Addr, err error) {
+	if !d.host.logEnabled(level) {
+		return
+	}
+	ok, suppressed := gate.Allow(time.Now(), time.Second)
+	if !ok {
+		return
+	}
+	attrs := []any{
+		"reason", reason,
+		"cmd", cmd.String(),
+		"src", src.String(),
+		"dst", dst.String(),
+		"suppressed", suppressed,
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err)
+	}
+	d.host.logAt(level, logging.ScopeLink, moduleDispatcher, evProtocolViolation, msg, attrs...)
 }
 
 // frameToBuffer converts a frame to the legacy packet.Buffer view. The payload

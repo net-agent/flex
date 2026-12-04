@@ -2,9 +2,11 @@ package node
 
 import (
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -30,6 +32,8 @@ type controlRequest struct {
 // controlPolicy captures the per-feature differences of an exchange.
 type controlPolicy struct {
 	poolName   string                // port pool name for Trace.PortExhausted
+	module     string                // log module (dialer/pinger/presence)
+	op         string                // log op (dial/ping/watch)
 	timeoutErr error                 // returned when no ack arrives
 	writeErr   error                 // optional wrapper for send failures
 	keepPort   bool                  // dial: the stream owns the local port after success
@@ -63,6 +67,13 @@ func controlRoundTrip[T any](
 	port, err := ports.Allocate()
 	if err != nil {
 		host.tracePortExhausted(policy.poolName, err)
+		host.logAt(slog.LevelError, logging.ScopeControl, policy.module, evPortExhausted, "port exhausted",
+			"reason", "port_exhausted",
+			"op", policy.op,
+			"pool", policy.poolName,
+			"capacity", ports.Capacity(),
+			"in_use", ports.InUse(),
+			"error", err)
 		return zero, err
 	}
 	release := true

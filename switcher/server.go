@@ -3,14 +3,18 @@ package switcher
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	domainpkg "github.com/net-agent/flex/v4/internal/domain"
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/packet"
@@ -31,11 +35,12 @@ type OnContextStartHandler func(ctx *Context)
 type OnContextStopHandler func(ctx *Context, duration time.Duration)
 
 type Server struct {
-	listenerMu sync.Mutex
-	listener   net.Listener
-	password   string
-	nextCtxID  atomic.Int32
-	startedAt  time.Time
+	listenerMu   sync.Mutex
+	listener     net.Listener
+	shutdownOnce sync.Once
+	password     string
+	nextCtxID    atomic.Int32
+	startedAt    time.Time
 
 	// fairMu / fairCfg 保护新连接的 link 写调度策略（SetSchedulerConfig）。
 	fairMu   sync.RWMutex
@@ -53,8 +58,17 @@ type Server struct {
 	registry  *contextRegistry
 	router    *packetRouter
 	presence  *presenceCenter
-	logger    *slog.Logger
-	ctxLogger *slog.Logger
+	logger    *logging.Logger
+	ctxLogger *logging.Logger
+
+	// levels holds the runtime-adjustable minimum level per module
+	// (server/registry/router/context/presence).
+	levels map[string]*slog.LevelVar
+
+	// Admission-control logs are attacker-triggerable before authentication,
+	// so they are sampled per IP (or globally for the connection cap).
+	authSampler   *logging.KeyedSampler
+	rejectSampler *logging.KeyedSampler
 }
 
 type ServerError struct {
@@ -67,6 +81,14 @@ type StatsResponse struct {
 	ActiveConnections int   `json:"active_connections"`
 	TotalContexts     int64 `json:"total_contexts"`
 	UptimeSeconds     int64 `json:"uptime_seconds"`
+
+	// Drop counters are exact totals over active connections. They are the
+	// non-sampled counterpart of the sampled log events.
+	SpoofedFrames int64 `json:"spoofed_frames"`
+	RouteMisses   int64 `json:"route_misses"`
+	LateAcks      int64 `json:"late_acks"`
+	SendFailures  int64 `json:"send_failures"`
+	QuotaDenied   int64 `json:"quota_denied"`
 }
 
 type ClientInfo struct {
@@ -84,6 +106,12 @@ type ClientStats struct {
 	BytesSent     int64  `json:"bytes_out"`
 	LastRTT       string `json:"rtt"`
 	LastRTTMs     int64  `json:"rtt_ms"`
+
+	SpoofedFrames int64 `json:"spoofed_frames"`
+	RouteMisses   int64 `json:"route_misses"`
+	LateAcks      int64 `json:"late_acks"`
+	SendFailures  int64 `json:"send_failures"`
+	QuotaDenied   int64 `json:"quota_denied"`
 }
 
 func NewServer(password string, logger *slog.Logger, logCfg *LogConfig) *Server {
@@ -96,21 +124,26 @@ func NewServer(password string, logger *slog.Logger, logCfg *LogConfig) *Server 
 	}
 
 	ipm, _ := idpool.New(1, packet.MaxIP-1)
-	regLogger := newModuleLogger(logger, cfg.Registry, "registry")
-	presence := newPresenceCenter(newModuleLogger(logger, cfg.Presence, "presence"))
-	reg := newContextRegistry(ipm, regLogger, presence)
+	levels := levelVarsFor(cfg)
+	base := logger.With("component", string(logging.ComponentSwitcher))
+	regLogger := logging.NewModuleLogger(base, levels["registry"], "registry")
+	presence := newPresenceCenter(logging.NewModuleLogger(base, levels["presence"], "presence").Slog())
+	reg := newContextRegistry(ipm, regLogger.Slog(), presence)
 
 	s := &Server{
 		password:  password,
 		startedAt: time.Now(),
 		registry:  reg,
 		presence:  presence,
-		logger:    newModuleLogger(logger, cfg.Server, "server"),
-		ctxLogger: newModuleLogger(logger, cfg.Context, "context"),
+		levels:    levels,
+		logger:    logging.NewModuleLogger(base, levels["server"], "server"),
+		ctxLogger: logging.NewModuleLogger(base, levels["context"], "context"),
 	}
 	s.fairCfg = sched.DefaultSchedulerConfig()
 	s.acceptor = link.NewAcceptor(link.AcceptConfig{PSK: password, Scheduler: s.fairCfg})
-	s.router = newPacketRouter(reg, newModuleLogger(logger, cfg.Router, "router"))
+	s.router = newPacketRouter(reg, logging.NewModuleLogger(base, levels["router"], "router").Slog())
+	s.authSampler = logging.NewKeyedSampler(1.0/10.0, 1, 4096, 10*time.Minute)
+	s.rejectSampler = logging.NewKeyedSampler(1.0/60.0, 1, 4096, 10*time.Minute)
 	s.limits = DefaultLimits()
 	s.applyLimits()
 	return s
@@ -121,6 +154,35 @@ func NewServer(password string, logger *slog.Logger, logCfg *LogConfig) *Server 
 func (s *Server) SetLimits(l Limits) {
 	s.limits = l
 	s.applyLimits()
+	s.logger.Event(slog.LevelInfo, string(EvConfigChanged), "limits updated",
+		"max_connections", l.MaxConnections,
+		"max_streams_per_context", l.MaxStreamsPerContext,
+		"max_presence_subscriptions", l.MaxPresenceSubscriptions,
+		"handshake_rate_per_ip", l.HandshakeRatePerIP,
+		"handshake_burst_per_ip", l.HandshakeBurstPerIP)
+}
+
+// SetLogLevel changes one module's minimum log level at runtime. It returns
+// false for an unknown module. The base logger's handler must also allow the
+// new level, otherwise records are still dropped by the handler.
+//
+// Module names: "server", "registry", "router", "context", "presence".
+func (s *Server) SetLogLevel(module string, level slog.Level) bool {
+	lv, ok := s.levels[module]
+	if !ok {
+		return false
+	}
+	lv.Set(level)
+	return true
+}
+
+// LogLevel returns the current minimum level of a module.
+func (s *Server) LogLevel(module string) (slog.Level, bool) {
+	lv, ok := s.levels[module]
+	if !ok {
+		return 0, false
+	}
+	return lv.Level(), true
 }
 
 func (s *Server) applyLimits() {
@@ -174,11 +236,19 @@ func (s *Server) SetEnableFairConn(enable bool) {}
 
 func (s *Server) GetStats() *StatsResponse {
 	ctxs := s.registry.activeContexts()
-	return &StatsResponse{
+	stats := &StatsResponse{
 		ActiveConnections: len(ctxs),
 		TotalContexts:     int64(s.nextCtxID.Load()),
 		UptimeSeconds:     int64(time.Since(s.startedAt).Seconds()),
 	}
+	for _, ctx := range ctxs {
+		stats.SpoofedFrames += ctx.drops.spoofed.Load()
+		stats.RouteMisses += ctx.drops.routeMiss.Load()
+		stats.LateAcks += ctx.drops.lateAck.Load()
+		stats.SendFailures += ctx.drops.sendFailed.Load()
+		stats.QuotaDenied += ctx.drops.quotaDenied.Load()
+	}
+	return stats
 }
 
 func (s *Server) GetClients() []ClientInfo {
@@ -201,6 +271,12 @@ func (s *Server) GetClients() []ClientInfo {
 				BytesSent:     atomic.LoadInt64(&ctx.Stats.BytesSent),
 				LastRTT:       rtt.String(),
 				LastRTTMs:     rtt.Milliseconds(),
+
+				SpoofedFrames: ctx.drops.spoofed.Load(),
+				RouteMisses:   ctx.drops.routeMiss.Load(),
+				LateAcks:      ctx.drops.lateAck.Load(),
+				SendFailures:  ctx.drops.sendFailed.Load(),
+				QuotaDenied:   ctx.drops.quotaDenied.Load(),
 			},
 		}
 		infos = append(infos, info)
@@ -217,6 +293,15 @@ func (s *Server) Serve(l net.Listener) error {
 	s.listener = l
 	s.listenerMu.Unlock()
 
+	s.logger.Event(slog.LevelInfo, string(EvServerStarted), "server started",
+		"addr", listenerAddr(l),
+		"max_connections", s.limits.MaxConnections,
+		"max_streams_per_context", s.limits.MaxStreamsPerContext,
+		"max_presence_subscriptions", s.limits.MaxPresenceSubscriptions,
+		"handshake_rate_per_ip", s.limits.HandshakeRatePerIP,
+		"handshake_burst_per_ip", s.limits.HandshakeBurstPerIP,
+		"scheduler_policy", s.schedulerConfig().Policy.String())
+
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -226,6 +311,7 @@ func (s *Server) Serve(l net.Listener) error {
 			if closed {
 				return nil
 			}
+			s.logger.Event(slog.LevelError, string(EvServerAcceptError), "server accept failed", "error", err)
 			return err
 		}
 
@@ -235,15 +321,28 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 }
 
+func listenerAddr(l net.Listener) string {
+	if l == nil || l.Addr() == nil {
+		return ""
+	}
+	return l.Addr().String()
+}
+
 func (s *Server) Close() error {
 	s.listenerMu.Lock()
 	l := s.listener
 	s.listener = nil
 	s.listenerMu.Unlock()
 
+	active := s.registry.activeContexts()
+	s.shutdownOnce.Do(func() {
+		s.logger.Event(slog.LevelInfo, string(EvServerStopped), "server stopped", "active_conns", len(active))
+	})
+
 	// 断开所有活跃连接：detach 完成索引清理、presence purge 与 conn 释放
 	// （不能只调 ctx.release——它会先置 attached=false，使后续 detach 空转）
-	for _, ctx := range s.registry.activeContexts() {
+	for _, ctx := range active {
+		ctx.setCloseReason("server_shutdown")
 		s.registry.detach(ctx)
 	}
 	s.presence.stop()
@@ -261,23 +360,63 @@ func (s *Server) Close() error {
 // 任一客户端都可以发送任意字节，读路径上的越界/断言失败不得打崩整个进程。
 // recover 只覆盖本连接的 goroutine，业务回调中的 panic 仍应视为 bug 向上暴露。
 func (s *Server) ServeConn(pc packet.Conn) (err error) {
+	var (
+		ctx      *Context
+		opened   bool
+		panicked bool
+		ip       string
+	)
+
 	defer pc.Close()
+	// The close record must run after the recover defer below, so a panicking
+	// connection is still reported with reason=panic instead of a nil error.
+	defer func() {
+		if ctx != nil && opened {
+			s.logConnClose(ctx, ip, panicked, err)
+		}
+	}()
 	defer func() {
 		if r := recover(); r != nil {
+			panicked = true
 			err = fmt.Errorf("switcher: recovered from panic: %v", r)
-			s.logger.Error("panic recovered in ServeConn", "panic", r, "stack", string(debug.Stack()))
+			if ctx != nil {
+				ctx.setCloseReason("panic")
+			}
+			attrs := []any{
+				"remote_ip", ip,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			}
+			if ctx != nil {
+				attrs = append(attrs, "ctx_id", ctx.id, "domain", ctx.Domain)
+			}
+			s.logger.Event(slog.LevelError, string(EvPanicRecovered), "panic recovered in ServeConn", attrs...)
 		}
 	}()
 
 	// 第零步：准入控制。握手在认证之前，是唯一可用的限流维度；
 	// 连接数配额在握手前拦截，避免半开连接把 goroutine/内存吃满。
-	ip := remoteIP(pc.GetRawConn())
-	if s.hsLimiter != nil && !s.hsLimiter.allow(ip) {
-		s.logger.Warn("handshake rate limited", "ip", ip)
-		return errRateLimited
+	ip = remoteIP(pc.GetRawConn())
+	if s.hsLimiter != nil {
+		if ok, reason := s.hsLimiter.allowReason(ip); !ok {
+			event := EvConnRejected
+			key := "rate:" + ip
+			if reason == limitReasonTableFull {
+				event = EvLimiterTableFull
+				key = "table_full"
+			}
+			if logOK, suppressed := s.rejectSampler.Allow(key, time.Now()); logOK {
+				s.logger.Event(slog.LevelWarn, string(event), "connection rejected",
+					"reason", reason, "remote_ip", ip, "suppressed", suppressed)
+			}
+			return errRateLimited
+		}
 	}
 	if !s.acquireConnSlot() {
-		s.logger.Warn("connection limit reached, reject", "ip", ip)
+		if logOK, suppressed := s.rejectSampler.Allow("limit", time.Now()); logOK {
+			s.logger.Event(slog.LevelWarn, string(EvConnRejected), "connection rejected",
+				"reason", "max_connections", "remote_ip", ip, "suppressed", suppressed)
+		}
 		return errTooManyConnections
 	}
 	defer s.releaseConnSlot()
@@ -287,17 +426,21 @@ func (s *Server) ServeConn(pc packet.Conn) (err error) {
 	tr := linkTransport(pc)
 	pending, hs, err := s.acceptor.Accept(tr)
 	if err != nil {
-		s.logger.Warn("handshake failed", "ip", ip, "error", err)
+		reason := authFailureReason(err)
+		if logOK, suppressed := s.authSampler.Allow("auth:"+ip+":"+reason, time.Now()); logOK {
+			s.logger.Event(slog.LevelWarn, string(EvAuthFailed), "handshake failed",
+				"reason", reason, "remote_ip", ip, "suppressed", suppressed, "error", err)
+		}
 		return err
 	}
 
 	// 第二步：注册 Context 并分配虚拟 IP。Context 尚未绑定 link/ready，
 	// 其他节点此时命中它时会等待握手的应答窗口。
-	ctx := newContext(int(s.nextCtxID.Add(1)), nil, hs.Domain, hs.Mac, s.ctxLogger)
+	ctx = newContext(int(s.nextCtxID.Add(1)), nil, hs.Domain, hs.Mac, s.ctxLogger.Slog())
 	defer ctx.release()
 
 	if err := s.registry.attach(ctx); err != nil {
-		s.logger.Warn("attach context failed", "domain", hs.Domain, "error", err)
+		// The registry already logs the specific cause.
 		return err
 	}
 	defer s.registry.detach(ctx)
@@ -305,29 +448,99 @@ func (s *Server) ServeConn(pc packet.Conn) (err error) {
 	// 第三步：发送握手应答（含分配的 IP），然后切换到安全 Link。
 	lnk, err := pending.Respond(ctx.IP)
 	if err != nil {
-		s.logger.Warn("response client failed", "domain", ctx.Domain, "mac", ctx.Mac, "error", err)
+		s.logger.Event(slog.LevelWarn, string(EvWriteFatal), "response client failed",
+			"domain", logging.Field(ctx.Domain), "mac", logging.Field(ctx.Mac), "error", err)
 		return fmt.Errorf("%w: %w", errHandlePCWriteFailed, err)
 	}
 	ctx.setLink(lnk)
 	ctx.markReady()
+	opened = true
+	s.logConnOpen(ctx, ip)
 
-	// 记录服务时长
-	start := time.Now()
 	if s.OnContextStart != nil {
 		s.OnContextStart(ctx)
 	}
 
 	err = s.router.serve(ctx)
 
-	// 计算并打印时长
-	dur := time.Since(start).Round(time.Second)
 	if s.OnContextStop != nil {
-		s.OnContextStop(ctx, dur)
-	}
-
-	if err != nil {
-		s.logger.Info("context serve ended", "ctx_id", ctx.id, "domain", ctx.Domain, "error", err)
+		s.OnContextStop(ctx, time.Since(ctx.AttachTime).Round(time.Second))
 	}
 
 	return err
+}
+
+func (s *Server) logConnOpen(ctx *Context, remoteIP string) {
+	s.logger.Event(slog.LevelInfo, string(EvConnOpen), "connection opened",
+		"ctx_id", ctx.id, "domain", ctx.Domain, "ip", ctx.IP,
+		"mac", logging.Field(ctx.Mac), "remote_ip", remoteIP)
+}
+
+func (s *Server) logConnClose(ctx *Context, remoteIP string, panicked bool, err error) {
+	reason, level := classifyCloseReason(ctx, panicked, err)
+	attrs := []any{
+		"ctx_id", ctx.id, "domain", ctx.Domain, "ip", ctx.IP,
+		"remote_ip", remoteIP,
+		"duration", time.Since(ctx.AttachTime),
+		"bytes_in", atomic.LoadInt64(&ctx.Stats.BytesReceived),
+		"bytes_out", atomic.LoadInt64(&ctx.Stats.BytesSent),
+		"streams", atomic.LoadInt32(&ctx.Stats.StreamCount),
+		"reason", reason,
+		"spoofed", ctx.drops.spoofed.Load(),
+		"route_miss", ctx.drops.routeMiss.Load(),
+		"late_ack", ctx.drops.lateAck.Load(),
+		"send_failed", ctx.drops.sendFailed.Load(),
+		"quota_denied", ctx.drops.quotaDenied.Load(),
+	}
+	if err != nil && level >= slog.LevelWarn {
+		attrs = append(attrs, "error", err)
+	}
+	s.logger.Event(level, string(EvConnClose), "connection closed", attrs...)
+}
+
+func authFailureReason(err error) string {
+	switch {
+	case errors.Is(err, domainpkg.ErrInvalidDomain):
+		return "invalid_domain"
+	case errors.Is(err, link.ErrHandshakeReplay):
+		return "replay"
+	case errors.Is(err, link.ErrHandshakeVersion):
+		return "version"
+	case errors.Is(err, link.ErrHandshakeRejected):
+		return "rejected"
+	default:
+		return "handshake"
+	}
+}
+
+func classifyCloseReason(ctx *Context, panicked bool, err error) (string, slog.Level) {
+	if reason := ctx.getCloseReason(); reason != "" {
+		switch reason {
+		case "write_failed", "read_error", "panic":
+			return reason, slog.LevelWarn
+		default:
+			return reason, slog.LevelInfo
+		}
+	}
+	if panicked {
+		return "panic", slog.LevelWarn
+	}
+	if err == nil {
+		return "closed", slog.LevelInfo
+	}
+	switch {
+	case errors.Is(err, link.ErrWriteFailed):
+		return "write_failed", slog.LevelWarn
+	case errors.Is(err, io.EOF):
+		return "client_closed", slog.LevelInfo
+	case errors.Is(err, net.ErrClosed):
+		return "conn_closed", slog.LevelInfo
+	case errors.Is(err, errContextClosed):
+		return "context_closed", slog.LevelInfo
+	}
+	if strings.Contains(err.Error(), "use of closed network connection") ||
+		strings.Contains(err.Error(), "closed pipe") {
+		return "conn_closed", slog.LevelInfo
+	}
+	return "read_error", slog.LevelWarn
 }

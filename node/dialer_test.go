@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
@@ -325,6 +326,57 @@ func TestHandleAckOpen_LateAckDoesNotLeakStream(t *testing.T) {
 	_, err = n.streamHub.getStream(sid)
 	assert.Equal(t, errStreamNotFound, err, "late ack should not leave an attached orphan stream")
 	assert.False(t, h.contains("release port failed"), "late ack must not release the port twice")
+}
+
+// A peer can send unsolicited AckOpenStream frames at frame rate. The rejected
+// path used to Warn for every frame; the dialer gate must emit at most one Warn
+// per second and report how many it suppressed.
+func TestHandleAckOpen_UnsolicitedWarnSampled(t *testing.T) {
+	h := &captureHandler{}
+	n := New(nil)
+	n.SetLogger(slog.New(h))
+	defer n.Close()
+
+	ack := packet.OpenStreamACK{Error: "denied"}
+	send := func(i int) {
+		t.Helper()
+		f, err := wire.NewControl(
+			wire.AckOpenStream,
+			wire.Addr{IP: 2, Port: uint16(100 + i)},
+			wire.Addr{IP: 1, Port: uint16(1000 + i)}, // no pending waiter
+			ack.Encode(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, n.dialer.handleAckOpenStreamFrame(f))
+	}
+
+	ackWarns := func() []captureRecord {
+		var out []captureRecord
+		for _, rec := range h.snapshot() {
+			if rec.level == slog.LevelWarn && rec.attrs["event"] == string(evProtocolViolation) {
+				out = append(out, rec)
+			}
+		}
+		return out
+	}
+
+	for i := 0; i < 5; i++ {
+		send(i)
+	}
+	recs := ackWarns()
+	require.Len(t, recs, 1, "a burst of unsolicited acks must emit exactly one Warn")
+	assert.Equal(t, "dispatch ack-msg failed", recs[0].msg)
+	assert.Equal(t, "ack_complete_failed", recs[0].attrs["reason"])
+	assert.Equal(t, string(logging.ScopeControl), recs[0].attrs["scope"], "the stream was never attached")
+	assert.Equal(t, string(logging.ComponentNode), recs[0].attrs["component"])
+	assert.Equal(t, "0", recs[0].attrs["suppressed"])
+
+	// After the one-second window the next record reports the suppressed count.
+	time.Sleep(1100 * time.Millisecond)
+	send(5)
+	recs = ackWarns()
+	require.Len(t, recs, 2)
+	assert.Equal(t, "4", recs[1].attrs["suppressed"])
 }
 
 func TestDialStreamReleasesPortOnClose(t *testing.T) {

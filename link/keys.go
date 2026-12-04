@@ -37,6 +37,14 @@ var (
 	errHandshakeReplay   = errors.New("link: handshake replay")
 )
 
+// Exported sentinels let callers classify handshake failures with errors.Is
+// instead of matching error strings.
+var (
+	ErrHandshakeRejected = errHandshakeRejected
+	ErrHandshakeVersion  = errHandshakeVersion
+	ErrHandshakeReplay   = errHandshakeReplay
+)
+
 func deriveBootKey(psk string, kdf KDF) []byte {
 	switch kdf {
 	case KDFHKDF:

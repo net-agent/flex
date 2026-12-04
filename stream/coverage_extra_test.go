@@ -45,8 +45,12 @@ func TestSetLoggerAndWindowAvailable(t *testing.T) {
 	s := New(&mockWriter{}, 128)
 	s.SetLogger(nil) // must not panic or clear the logger
 	require.NotNil(t, s.logger)
-	s.SetLogger(slog.New(slog.DiscardHandler))
+	require.NotNil(t, s.logger.Slog())
 	require.NotNil(t, s.acks.logger)
+	s.SetLogger(slog.New(slog.DiscardHandler))
+	require.NotNil(t, s.logger)
+	require.NotNil(t, s.acks.logger)
+	assert.Same(t, s.logger, s.acks.logger, "Stream.SetLogger must rewire the ack tracker")
 	assert.Equal(t, int32(128), s.GetWindowAvailable())
 }
 

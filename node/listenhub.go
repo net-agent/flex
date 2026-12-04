@@ -3,11 +3,13 @@ package node
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/stream"
 	"github.com/net-agent/flex/v4/wire"
@@ -34,6 +36,19 @@ func newListenHub(host *Node, portm *idpool.Pool) *ListenHub {
 }
 
 func (hub *ListenHub) Listen(port uint16) (net.Listener, error) {
+	listener, err := hub.listen(port)
+	if err != nil {
+		return nil, err
+	}
+	hub.host.logAt(slog.LevelInfo, logging.ScopeLink, moduleListen, evListenerRegistered, "listener registered",
+		"port", port, "addr", listener.str, "replay", false)
+	return listener, nil
+}
+
+// listen is the side-effect-free registration primitive. The session replay
+// path uses it directly because it emits listener_registered with replay=true
+// and must not produce a duplicate replay=false record.
+func (hub *ListenHub) listen(port uint16) (*Listener, error) {
 	listener := &Listener{
 		hub:     hub,
 		port:    port,
@@ -105,11 +120,13 @@ func (hub *ListenHub) handleOpenFrame(f *wire.Frame) error {
 		}
 		reply, err := wire.NewControl(wire.AckOpenStream, f.Dst(), f.Src(), ack.Encode())
 		if err != nil {
-			hub.host.logger.Warn("build ack-msg failed", "error", err)
+			hub.host.logAt(slog.LevelWarn, logging.ScopeLink, moduleListen, evInvariantViolation, "build ack-msg failed",
+				"reason", "build_ack_failed", "dest", f.Src().String(), "error", err)
 			return
 		}
 		if err := hub.host.SendFrame(reply); err != nil {
-			hub.host.logger.Warn("write ack-msg failed", "error", err)
+			hub.host.logAt(slog.LevelWarn, logging.ScopeLink, moduleListen, evLinkWriteFailed, "write ack-msg failed",
+				"reason", "ack_write_failed", "dest", f.Src().String(), "error", err)
 		}
 	}()
 
@@ -123,7 +140,7 @@ func (hub *ListenHub) handleOpenFrame(f *wire.Frame) error {
 	req := packet.DecodeOpenStreamRequest(f.Payload())
 	remoteDomain := req.Domain
 	if remoteDomain == "" && f.Src().IP == hub.host.ip {
-		remoteDomain = hub.host.domain
+		remoteDomain = hub.host.GetDomain()
 	}
 
 	// Negotiate Window Size：双方都使用确定值，取较小者。
@@ -142,14 +159,14 @@ func (hub *ListenHub) handleOpenFrame(f *wire.Frame) error {
 
 	s = stream.NewAcceptStreamWithEndpoint(
 		hub.host,
-		hub.host.domain, f.Dst().IP, f.Dst().Port,
+		hub.host.GetDomain(), f.Dst().IP, f.Dst().Port,
 		remoteDomain, f.Src().IP, f.Src().Port,
 		negotiatedWindowSize,
 	)
 
 	// ack 发出后对端就会马上发数据，因此先完成 stream 和 sid 的绑定，
 	// 再应答 ack，避免时序问题导致数据包丢失。
-	if err := hub.host.streamHub.attachStream(s, f.SID().Uint64()); err != nil {
+	if err := hub.host.streamHub.attachStreamWithLabel(s, f.SID().Uint64(), f.SID().String()); err != nil {
 		ackMessage = err.Error()
 		return nil
 	}

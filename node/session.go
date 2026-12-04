@@ -7,6 +7,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/stream"
@@ -96,7 +97,7 @@ func NewSession(connector ConnectFunc, cfg SessionConfig) *Session {
 func (s *Session) configureNode(n *Node, ip uint16) {
 	n.SetIP(ip)
 	n.SetDomain(s.conn.config.Domain)
-	n.SetLogger(s.conn.logger)
+	n.SetLogger(s.conn.logger.Slog())
 	n.SetTrace(s.conn.trace)
 	n.SetPresenceHandler(s.pres.dispatch)
 }
@@ -130,8 +131,9 @@ func (s *Session) SetConnectTimeout(timeout time.Duration) {
 // SetLogger 设置 Session 日志器，每次重连新建 Node 时会自动注入。仅应在 Serve 之前调用。
 func (s *Session) SetLogger(l *slog.Logger) {
 	if l != nil {
-		s.conn.setLogger(l)
-		s.pres.setLogger(l)
+		logger := logging.From(l)
+		s.conn.setLogger(logger)
+		s.pres.setLogger(logger)
 	}
 }
 

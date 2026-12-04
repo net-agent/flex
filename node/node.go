@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/packet"
@@ -27,7 +28,24 @@ var (
 
 var (
 	DefaultHeartbeatInterval = time.Second * 15
+
+	// nextLinkID gives every Node a process-local identity. A Node owns exactly
+	// one physical link; logs from the link and from its streams carry this id
+	// so they can be correlated after a reconnect.
+	nextLinkID atomic.Uint64
 )
+
+// nodeStopSummary is captured before Node.Close tears down streams/listeners,
+// so session-level offline records can report the same end-of-link counters as
+// the link-level node_stopped record.
+type nodeStopSummary struct {
+	Reason    string
+	Uptime    time.Duration
+	BytesIn   int64
+	BytesOut  int64
+	Streams   int
+	Listeners int
+}
 
 type FlowConfig struct {
 	Bandwidth     int64 // bytes per second
@@ -45,14 +63,26 @@ type Node struct {
 	pinger     *Pinger
 	watcher    *Watcher
 	streamHub  *StreamHub
-	logger     *slog.Logger
+	logger     *logging.Logger
 
-	network string
-	domain  string
-	ip      uint16
+	network  string
+	domainMu sync.RWMutex
+	domain   string
+	ip       uint16
+
+	// linkID is assigned at construction and is immutable. epoch is assigned
+	// when a Session installs the Node; both are log correlation fields.
+	linkID uint64
+	epoch  uint64
 
 	done      chan struct{}
 	onceClose sync.Once
+
+	closeReasonMu sync.Mutex
+	closeReason   string
+
+	stopMu      sync.Mutex
+	stopSummary nodeStopSummary
 
 	startedAt time.Time
 	trace     *Trace
@@ -131,7 +161,8 @@ func newNodeWithLink(lnk *link.Link, portMin, portMax uint16, heartbeatInterval 
 	node := &Node{
 		lnk:       lnk,
 		done:      make(chan struct{}),
-		logger:    slog.Default(),
+		logger:    logging.From(slog.Default()),
+		linkID:    nextLinkID.Add(1),
 		startedAt: time.Now(),
 	}
 
@@ -170,9 +201,19 @@ func transportFor(conn packet.Conn) link.Transport {
 func (node *Node) SetNetwork(n string) { node.network = n }
 func (node *Node) GetNetwork() string  { return node.network }
 
-// SetDomain 设置节点域名。仅应在 Serve 之前调用，运行期间修改会破坏路由身份。
-func (node *Node) SetDomain(domain string) { node.domain = domain }
-func (node *Node) GetDomain() string       { return node.domain }
+// SetDomain 设置节点域名。推荐在 Serve 之前调用；运行期间修改会破坏路由身份。
+// 域名读取与日志记录使用 RWMutex 保护，避免与调试/测试中的运行期修改产生数据竞争。
+func (node *Node) SetDomain(domain string) {
+	node.domainMu.Lock()
+	node.domain = domain
+	node.domainMu.Unlock()
+}
+
+func (node *Node) GetDomain() string {
+	node.domainMu.RLock()
+	defer node.domainMu.RUnlock()
+	return node.domain
+}
 
 // SetIP 设置节点虚拟 IP。仅应在 Serve 之前调用，运行期间修改会破坏路由身份。
 func (node *Node) SetIP(ip uint16) { node.ip = ip }
@@ -181,11 +222,12 @@ func (node *Node) GetIP() uint16   { return node.ip }
 // Link returns the node's link. Exposed for advanced integrations and tests.
 func (node *Node) Link() *link.Link { return node.lnk }
 
-// SetLogger 设置节点日志器。各组件经 host 指针惰性读取，调用后即对全组件生效。
+// SetLogger 设置节点日志器。各组件经 host 指针惰性读取，调用后即对全组件生效；
+// 新建的 stream 也会继承该 logger（带 scope=stream、link_id、sid 等字段）。
 // 仅应在 Serve 之前调用。
 func (node *Node) SetLogger(l *slog.Logger) {
 	if l != nil {
-		node.logger = l
+		node.logger = logging.From(l)
 	}
 }
 func (node *Node) GetReadWriteSize() (read, written int64) {
@@ -351,25 +393,93 @@ func (node *Node) Serve() (err error) {
 		return err
 	}
 	defer node.Close()
+	defer func() { node.logStop(err) }()
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("node: recovered from panic: %v", r)
-			node.logger.Error("panic recovered in Node.Serve", "panic", r, "stack", string(debug.Stack()))
+			node.setCloseReason("panic")
+			node.logAt(slog.LevelError, logging.ScopeLink, moduleNode, evPanicRecovered,
+				"panic recovered in Node.Serve", "panic", r, "stack", string(debug.Stack()))
 		}
 	}()
+
+	node.logAt(slog.LevelInfo, logging.ScopeLink, moduleNode, evNodeStarted, "node started")
 
 	go node.dispatcher.processCmdChan()
 	go node.dispatcher.processDataChan()
 
 	ticker := time.NewTicker(node.heartbeat.interval)
 	defer ticker.Stop()
-	go node.heartbeat.run(ticker, node.done, func() { node.Close() })
+	go node.heartbeat.run(ticker, node.done, func() { node.closeWithReason("heartbeat_failed") })
 
 	return node.readLoop()
 }
 
+// logStop records the link-level end of a Node. It runs before the deferred
+// Close, so stream/listener counts and byte counters are still meaningful.
+func (node *Node) logStop(err error) {
+	reason, level := nodeStopReason(node, err)
+	read, written := node.GetReadWriteSize()
+	summary := nodeStopSummary{
+		Reason:    reason,
+		Uptime:    time.Since(node.startedAt),
+		BytesIn:   read,
+		BytesOut:  written,
+		Streams:   node.activeStreamCount(),
+		Listeners: len(node.GetListeners()),
+	}
+	node.setStopSummary(summary)
+	attrs := []any{
+		"reason", summary.Reason,
+		"uptime_ms", summary.Uptime.Milliseconds(),
+		"bytes_in", summary.BytesIn,
+		"bytes_out", summary.BytesOut,
+		"streams", summary.Streams,
+		"listeners", summary.Listeners,
+	}
+	if err != nil && level >= slog.LevelWarn {
+		attrs = append(attrs, "error", err)
+	}
+	node.logAt(level, logging.ScopeLink, moduleNode, evNodeStopped, "node stopped", attrs...)
+}
+
+func (node *Node) setStopSummary(s nodeStopSummary) {
+	node.stopMu.Lock()
+	node.stopSummary = s
+	node.stopMu.Unlock()
+}
+
+func (node *Node) lastStopSummary() (nodeStopSummary, bool) {
+	node.stopMu.Lock()
+	defer node.stopMu.Unlock()
+	return node.stopSummary, node.stopSummary.Reason != ""
+}
+
+func (node *Node) closeWithReason(reason string) error {
+	node.setCloseReason(reason)
+	return node.Close()
+}
+
+func (node *Node) setCloseReason(reason string) {
+	if reason == "" {
+		return
+	}
+	node.closeReasonMu.Lock()
+	if node.closeReason == "" {
+		node.closeReason = reason
+	}
+	node.closeReasonMu.Unlock()
+}
+
+func (node *Node) getCloseReason() string {
+	node.closeReasonMu.Lock()
+	defer node.closeReasonMu.Unlock()
+	return node.closeReason
+}
+
 func (node *Node) Close() error {
 	node.onceClose.Do(func() {
+		node.setCloseReason("node_closed")
 		// 1. 广播关闭信号，通知 Heartbeat 等 goroutine 退出
 		close(node.done)
 

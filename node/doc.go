@@ -19,6 +19,8 @@
 //	controlcall.go shared request/response skeleton (dial, ping, watch)
 //	heartbeat.go   liveness probe (heartbeat_observe.go holds its accessors)
 //	observe.go     snapshot, rates, trace hooks and failure counters
+//	event.go       stable log event names
+//	log.go         node log helpers (scopes, base fields, component stamping)
 //	scheduler.go   link write-scheduling configuration
 //	connect.go     v4 handshake entry point
 //
@@ -39,7 +41,8 @@
 //  5. pinger.go and watcher.go (control services)
 //  6. controlcall.go (shared request/response skeleton)
 //  7. observe.go (metrics and trace hooks)
-//  8. session*.go (reconnect layer)
+//  8. event.go and log.go (logging contract: scope/event/link_id/sid)
+//  9. session*.go (reconnect layer)
 //
 // # Frame ownership
 //
@@ -63,6 +66,15 @@
 //  6. Session: Node installation and Close are serialized by connManager.mu,
 //     and listener replay is part of that critical section. Presence intents
 //     outlive a connection and are reconciled with an epoch-scoped snapshot.
+//
+// # Logging
+//
+// Every Node-owned record carries scope (session/link/control/stream),
+// module, component=node, event and link_id. Stream records additionally carry
+// sid and stream_index, so a stream event can always be joined to the physical
+// link that carried it; the stream package stamps component=stream on records
+// it owns. The Gate/Field primitives live in internal/logging. See
+// docs/node_logging_zh.md for the event catalog.
 //
 // # Compatibility
 //

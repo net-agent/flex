@@ -325,46 +325,128 @@ func TestTraceNilSafe(t *testing.T) {
 	n.trace.streamClosed(nil)
 }
 
+type captureRecord struct {
+	level slog.Level
+	msg   string
+	attrs map[string]string
+}
+
+type captureState struct {
+	mu      sync.Mutex
+	records []captureRecord
+}
+
+// captureHandler keeps the level, message and all attributes (including base
+// attributes added through Logger.With) so tests can assert on the structured
+// contract instead of only on message text.
 type captureHandler struct {
-	mu    sync.Mutex
-	msgs  []string
-	attrs []map[string]string
+	stateMu sync.Mutex
+	state   *captureState
+	base    map[string]string
+}
+
+func (h *captureHandler) ensureState() *captureState {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	if h.state == nil {
+		h.state = &captureState{}
+	}
+	return h.state
 }
 
 func (h *captureHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
 func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.msgs = append(h.msgs, r.Message)
-	m := make(map[string]string, r.NumAttrs())
+	st := h.ensureState()
+	attrs := make(map[string]string, len(h.base)+r.NumAttrs())
+	for k, v := range h.base {
+		attrs[k] = v
+	}
 	r.Attrs(func(a slog.Attr) bool {
-		m[a.Key] = a.Value.String()
+		attrs[a.Key] = a.Value.String()
 		return true
 	})
-	h.attrs = append(h.attrs, m)
+	st.mu.Lock()
+	st.records = append(st.records, captureRecord{level: r.Level, msg: r.Message, attrs: attrs})
+	st.mu.Unlock()
 	return nil
 }
-func (h *captureHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
-func (h *captureHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func (h *captureHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	base := make(map[string]string, len(h.base)+len(as))
+	for k, v := range h.base {
+		base[k] = v
+	}
+	for _, a := range as {
+		base[a.Key] = a.Value.String()
+	}
+	return &captureHandler{state: h.ensureState(), base: base}
+}
+
+func (h *captureHandler) WithGroup(_ string) slog.Handler { return h }
+
+func (h *captureHandler) snapshot() []captureRecord {
+	st := h.ensureState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]captureRecord, len(st.records))
+	copy(out, st.records)
+	return out
+}
+
 func (h *captureHandler) contains(msg string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, m := range h.msgs {
-		if m == msg {
+	for _, rec := range h.snapshot() {
+		if rec.msg == msg {
 			return true
 		}
 	}
 	return false
 }
+
 func (h *captureHandler) containsAttr(msg, key, val string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for i, m := range h.msgs {
-		if m == msg && h.attrs[i][key] == val {
+	for _, rec := range h.snapshot() {
+		if rec.msg == msg && rec.attrs[key] == val {
 			return true
 		}
 	}
 	return false
+}
+
+func (h *captureHandler) hasEvent(event string) bool {
+	for _, rec := range h.snapshot() {
+		if rec.attrs["event"] == event {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *captureHandler) countEvent(event string) int {
+	n := 0
+	for _, rec := range h.snapshot() {
+		if rec.attrs["event"] == event {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *captureHandler) recordForEvent(event string) (captureRecord, bool) {
+	for _, rec := range h.snapshot() {
+		if rec.attrs["event"] == event {
+			return rec, true
+		}
+	}
+	return captureRecord{}, false
+}
+
+func (h *captureHandler) recordForMsg(msg string) (captureRecord, bool) {
+	for _, rec := range h.snapshot() {
+		if rec.msg == msg {
+			return rec, true
+		}
+	}
+	return captureRecord{}, false
 }
 
 func TestSetLoggerPropagatesToComponents(t *testing.T) {
@@ -374,13 +456,13 @@ func TestSetLoggerPropagatesToComponents(t *testing.T) {
 	n.SetDomain("loggerdom")
 	n.SetLogger(slog.New(h))
 
-	// dispatcher 路径：在未启动的节点上 dispatch 会打 warn 日志，
+	// dispatcher 路径：在未启动的节点上 dispatch 会打 debug 日志，
 	// 且应带上惰性读取的 domain 属性（覆盖原 init 拷贝导致 domain 恒为空的问题）
 	n.WriteBuffer(packet.NewBuffer())
 	assert.True(t, h.containsAttr("dispatch buffer on stopped node", "domain", "loggerdom"),
 		"dispatcher warn log should go to the logger set by SetLogger, with domain attr")
 
-	// heartbeat 路径：checker 失败时打 "check alive failed" warn 日志
+	// heartbeat 路径：checker 失败时打 "check alive failed" error/warn 日志
 	n.heartbeat.SetChecker(func() error { return errors.New("boom") })
 	n.heartbeat.interval = time.Millisecond
 	go n.heartbeat.run(time.NewTicker(time.Millisecond*10), n.done, func() {})
@@ -392,7 +474,7 @@ func TestSetLoggerPropagatesToComponents(t *testing.T) {
 	// nil logger 不应清空已有 logger
 	prev := n.logger
 	n.SetLogger(nil)
-	assert.Equal(t, prev, n.logger)
+	assert.Same(t, prev.Slog(), n.logger.Slog())
 }
 
 func TestSnapshotRatesSince(t *testing.T) {

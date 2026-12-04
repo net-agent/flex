@@ -56,10 +56,11 @@ link.Link（一条物理连接：握手/加密/公平写）
 | `ControlCall` | `controlcall.go` | 端口分配 → pending → 发帧 → 等待 → 释放（或转移）端口 | `host.GetIP()`、`SendFrame`、Trace 端口耗尽钩子 | 无 |
 | `Heartbeat` | `heartbeat.go`、`heartbeat_observe.go` | 写活动时间、探活 ticker、失败即关闭 | `logger`、failure 计数器、Trace 钩子 | `Serve` 内一个 ticker 协程 |
 | 观测 | `observe.go` | `Snapshot`/`RatesSince`/`Trace`/失败计数器聚合 | 直接读各组件的统计字段 | 无 |
+| 日志契约 | `event.go`、`log.go`、`internal/logging` | 稳定 `event` 名、`scope`/`module`/`component`、基字段、采样与字段截断 | `logger`、`link_id`/`epoch`、`GetDomain()` | 无 |
 | 调度配置 | `scheduler.go` | `SchedulerConfig` 与 `link` 的桥接 | — | 无 |
 | 握手入口 | `connect.go` | 在已建立连接上完成 v4 握手并构造 Node | `transportFor` | 无 |
 
-> 组件仍持有 `host *Node` 并直接读取 `logger`/`domain`/`ip`/`failures`/`streamHub`。
+> 组件仍持有 `host *Node` 并直接读取 `logger`/`ip`/`failures`/`streamHub`；`domain` 通过 `GetDomain()` 读取（RWMutex 保护，支持测试/运行期修改）。
 > 这是包内有意保留的写法；如果将来需要把组件移到子包，先按调用点收敛成接口，不要直接搬目录。
 
 ## 4. Session 层地图
@@ -128,6 +129,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | 改关闭/滞留语义 | `streamhub.go` 的清理、`Node.Close` 顺序、`Session` 关闭、`observe` 的关闭历史、相关测试 |
 | 改端口分配 | `node.go` 的 `newNodeWithLink` 三个池、dialer/listen/streamhub/pinger/watcher 的使用、`Inspect` 的 `PortPools`、端口耗尽 Trace |
 | 改 presence | `presence_view.go` 语义、`watcher.go`（单连接）、`session_presence.go`（跨连接）、`switcher/presence.go`、`epoch` 使用点 |
+| 改日志事件/级别/字段 | `docs/node_logging_zh.md`、`event.go`/`log.go`、`internal/logging`、`log_test.go`、各调用点的 `scope`/`component`/`link_id`/`sid` 关联；switcher 侧同步 `docs/logging_zh.md`、`docs/logging_design_zh.md` |
 | 改重连行为 | `session_conn.go` 的 `serve`/`serveNode`、`session_attempt.go` 的 `connAttempt.run`、冷启动 `waitNode`、listener 重放、`presenceState.onNodeOnline`、`session_test.go` 的状态机用例 |
 | 改 Dispatcher lane | 两条 channel 的容量与发送点、`stop()` 竞态、旧注册 API 的转换路径、frame 所有权注释 |
 | 加配置 setter | `Session` 门面、`connManager` 字段、`configureNode` 注入点（重连后仍生效）、文档的 "仅在 Serve 前调用" 说明 |
@@ -186,6 +188,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | `session_cov_test.go` | 错误路径、重同步失败、退避、连接器边界 |
 | `scheduler_test.go` | 调度配置 |
 | `misc_cov_test.go` | 心跳分支等零散路径 |
+| `log_test.go` | `scope`（link/stream/session）区分、生命周期事件、clean close 回归、采样与字段截断 |
 | `cov_helpers_test.go` | 共享测试设施（tapped node、capture handler、test node/pool） |
 | `utils_test.go` | `Pipe` 直连对 + ping 冒烟 |
 | `example_test.go` | 可运行示例 |
@@ -231,5 +234,5 @@ COVERAGE_MIN=95 ./coverage_test.sh    # 全仓覆盖率
 **改造记录（2026-12）**：本轮在不改变公开 API 的前提下完成了四步结构收敛——
 删除遗留 handler 适配层与不可达入口（净减约 190 行生产代码）、组件改为显式构造并移除测试倒逼的判空、
 dial/ping/watch 共用 `controlRoundTrip`、Session 拆为 `connManager` + `listenerSet` + `presenceState`
-（`session.go` 从 776 行降到约 270 行）。现状度量：19 个生产文件（含 `doc.go`），`node` 包语句覆盖率约 98%，
+（`session.go` 从 776 行降到约 270 行）。现状度量：22 个生产文件（含 `doc.go`、`event.go`、`log.go`），`node` 包语句覆盖率约 98%，
 未覆盖语句集中于不可能触发的错误分支。

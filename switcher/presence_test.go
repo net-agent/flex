@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/node"
 	"github.com/net-agent/flex/v4/packet"
@@ -214,7 +215,7 @@ func TestPresenceCenterVersionRules(t *testing.T) {
 	pc := &presenceCenter{
 		events: make(chan presenceMsg, 8),
 		done:   make(chan struct{}),
-		logger: slog.Default(),
+		logger: logging.From(slog.Default()),
 		state:  make(map[string]presenceEntry),
 		subs:   make(map[uint16]*presenceSub),
 	}
@@ -304,7 +305,7 @@ func TestPresenceCenterSweep(t *testing.T) {
 	pc := &presenceCenter{
 		events:     make(chan presenceMsg, 8),
 		done:       make(chan struct{}),
-		logger:     slog.Default(),
+		logger:     logging.From(slog.Default()),
 		offlineTTL: time.Hour,
 		state:      make(map[string]presenceEntry),
 		subs:       make(map[uint16]*presenceSub),
@@ -346,7 +347,7 @@ func TestPresenceCenterPurge(t *testing.T) {
 	pc := &presenceCenter{
 		events:   make(chan presenceMsg, 8),
 		done:     make(chan struct{}),
-		logger:   slog.Default(),
+		logger:   logging.From(slog.Default()),
 		state:    make(map[string]presenceEntry),
 		subs:     make(map[uint16]*presenceSub),
 		watchers: make(map[string]map[uint16]struct{}),

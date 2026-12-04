@@ -1,6 +1,7 @@
 package switcher
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/net-agent/flex/v4/link"
 	"github.com/net-agent/flex/v4/packet"
@@ -31,11 +33,12 @@ type Context struct {
 	Domain string
 	Mac    string
 	IP     uint16
-	logger *slog.Logger
+	logger *logging.Logger
 
 	mu       sync.Mutex
 	link     *link.Link
 	attached bool
+	reason   string // optional override for the connection-close reason
 
 	// ipLease 是该 ctx 虚拟 IP 的租约。释放走 Lease.Release（幂等），
 	// 避免 detach / 域名替换两条路径各释放一次导致 IP 池记账漂移。
@@ -55,6 +58,16 @@ type Context struct {
 	pingIndex atomic.Int32
 	pingBack  sync.Map
 	Stats     ContextStats
+
+	// Hot-path log gates. Each gate keeps the first event and rate-limits the
+	// rest; the matching counters keep exact totals for the connection summary.
+	spoofedGate   logging.Gate
+	quotaGate     logging.Gate
+	routeMissGate logging.Gate
+	lateAckGate   logging.Gate
+	sendFailGate  logging.Gate
+	subscribeGate logging.Gate
+	drops         contextDrops
 }
 
 // pingWaiter owns the reply channel for one ping. It makes delivery safe when
@@ -109,6 +122,17 @@ type ContextStats struct {
 	LastRTT       int64 // nanoseconds, use atomic access
 }
 
+// contextDrops holds exact per-connection drop counters. Log lines on hot paths
+// are sampled, but these counters are not: the connection summary reports them
+// verbatim, so suppression never hides "how many happened".
+type contextDrops struct {
+	spoofed     atomic.Int64
+	quotaDenied atomic.Int64
+	routeMiss   atomic.Int64
+	lateAck     atomic.Int64
+	sendFailed  atomic.Int64
+}
+
 // NewContext is the legacy constructor. It wraps conn in a plaintext link and
 // marks the context ready immediately; the server uses newContext so it can
 // write the handshake response before forwarding starts.
@@ -132,14 +156,16 @@ func NewContext(id int, conn packet.Conn, domain, mac string, logger *slog.Logge
 }
 
 func newContext(id int, l *link.Link, domain, mac string, logger *slog.Logger) *Context {
-	if logger == nil {
-		logger = slog.Default()
+	log := logging.From(logger)
+	log = log.With("ctx_id", id)
+	if domain != "" {
+		log = log.With("domain", domain)
 	}
 	return &Context{
 		id:         id,
 		Domain:     domain,
 		Mac:        mac,
-		logger:     logger,
+		logger:     log,
 		link:       l,
 		ready:      make(chan struct{}),
 		done:       make(chan struct{}),
@@ -176,6 +202,23 @@ func (ctx *Context) setAttached(v bool) {
 	ctx.mu.Unlock()
 }
 
+// setCloseReason records why the connection is being torn down when the
+// trigger is not a read error (domain replacement, server shutdown, panic).
+// The first reason wins.
+func (ctx *Context) setCloseReason(reason string) {
+	ctx.mu.Lock()
+	if ctx.reason == "" {
+		ctx.reason = reason
+	}
+	ctx.mu.Unlock()
+}
+
+func (ctx *Context) getCloseReason() string {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
+	return ctx.reason
+}
+
 // SendFrame takes ownership of f. It waits for the handshake response window
 // to close before writing, so a forwarded packet can never precede the
 // handshake response.
@@ -183,19 +226,51 @@ func (ctx *Context) SendFrame(f *wire.Frame) error {
 	if f == nil {
 		return nil
 	}
+	// Capture the header before handing ownership to the link: a failed send
+	// may release (and recycle) the frame.
+	cmd := f.Cmd()
+	dst := f.Dst()
+
 	select {
 	case <-ctx.ready:
 	case <-ctx.done:
 		f.Release()
+		ctx.logSendFailed(cmd, dst, errContextClosed)
 		return errContextClosed
 	}
 	l := ctx.getLink()
 	if l == nil {
 		f.Release()
+		ctx.logSendFailed(cmd, dst, errNilContextConn)
 		return errNilContextConn
 	}
 	atomic.AddInt64(&ctx.Stats.BytesSent, int64(f.PayloadSize()+wire.HeaderSize))
-	return l.SendFrame(f)
+	if err := l.SendFrame(f); err != nil {
+		ctx.logSendFailed(cmd, dst, err)
+		return err
+	}
+	return nil
+}
+
+// logSendFailed is the single diagnostic log for failed writes to a peer. All
+// callers rely on it instead of logging their own "forward/reply failed" line,
+// which keeps one send failure to one (rate-limited) record.
+func (ctx *Context) logSendFailed(cmd wire.Cmd, dst wire.Addr, err error) {
+	ctx.drops.sendFailed.Add(1)
+	if ctx.logger == nil || !ctx.logger.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	ok, suppressed := ctx.sendFailGate.Allow(time.Now(), time.Second)
+	if !ok {
+		return
+	}
+	ctx.logger.Event(slog.LevelDebug, string(EvSendFailed), "send failed",
+		"cmd", cmd.String(),
+		"dst_ip", dst.IP,
+		"dst_port", dst.Port,
+		"suppressed", suppressed,
+		"error", err,
+	)
 }
 
 // SendControl builds a control frame and sends it. The payload is copied by the

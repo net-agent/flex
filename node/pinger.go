@@ -2,10 +2,12 @@ package node
 
 import (
 	"errors"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -38,6 +40,8 @@ func (p *Pinger) PingDomain(domain string, timeout time.Duration) (time.Duration
 		timeout: timeout,
 	}, controlPolicy{
 		poolName:   "pinger", // pinger 使用独立的端口池
+		module:     modulePinger,
+		op:         "ping",
 		timeoutErr: ErrPingDomainTimeout,
 		onFailure: func(callStage) {
 			atomic.AddInt64(&p.host.failures.PingFailed, 1)
@@ -53,12 +57,13 @@ func (p *Pinger) PingDomain(domain string, timeout time.Duration) (time.Duration
 // the dispatcher releases f after it returns.
 func (p *Pinger) handlePingFrame(f *wire.Frame) error {
 	if p.ignorePing {
-		p.host.logger.Warn("ignore ping request", "srcip", f.Src().IP)
+		p.host.logAt(slog.LevelDebug, logging.ScopeLink, modulePinger, evFrameDropped, "ignore ping request",
+			"reason", "ping_ignored", "srcip", f.Src().IP)
 		return nil
 	}
 	probeDomain := string(f.Payload())
 	var payload []byte
-	if probeDomain != "" && probeDomain != p.host.domain {
+	if probeDomain != "" && probeDomain != p.host.GetDomain() {
 		payload = []byte("domain not match")
 	}
 	reply, err := wire.NewControl(
@@ -71,7 +76,8 @@ func (p *Pinger) handlePingFrame(f *wire.Frame) error {
 		return err
 	}
 	if err := p.host.SendFrame(reply); err != nil {
-		p.host.logger.Warn("write ping response failed", "error", err)
+		p.host.logAt(slog.LevelWarn, logging.ScopeLink, modulePinger, evLinkWriteFailed, "write ping response failed",
+			"reason", "ping_response_write_failed", "dest", f.Src().String(), "error", err)
 	}
 	return nil
 }

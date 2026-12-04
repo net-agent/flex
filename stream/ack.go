@@ -1,9 +1,12 @@
 package stream
 
 import (
+	"context"
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/net-agent/flex/v4/internal/logging"
 )
 
 var (
@@ -34,21 +37,20 @@ type ackTracker struct {
 	done      chan struct{}
 	send      func(uint16) error
 	onSent    func(int64)
-	logger    *slog.Logger
+	logger    *logging.Logger
+	logGate   logging.Gate // rate gate for ack-failure records
+	sid       string       // log label; set by Stream.SetSID
 	interval  time.Duration
 	threshold int64
 }
 
 func newAckTracker(send func(uint16) error, onSent func(int64), logger *slog.Logger) *ackTracker {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &ackTracker{
 		wake:      make(chan struct{}, 1),
 		done:      make(chan struct{}),
 		send:      send,
 		onSent:    onSent,
-		logger:    logger,
+		logger:    logging.From(logger),
 		interval:  DefaultAckFlushInterval,
 		threshold: DefaultAckFlushThreshold,
 	}
@@ -160,7 +162,7 @@ func (a *ackTracker) flush() {
 			chunk = 0xFFFF
 		}
 		if err := a.send(uint16(chunk)); err != nil {
-			a.logger.Warn("SendDataAck failed", "error", err.Error())
+			a.logAckFailure(err)
 			return
 		}
 		if a.onSent != nil {
@@ -168,6 +170,23 @@ func (a *ackTracker) flush() {
 		}
 		remaining -= chunk
 	}
+}
+
+func (a *ackTracker) logAckFailure(err error) {
+	if a == nil || a.logger == nil || !a.logger.Slog().Enabled(context.Background(), slog.LevelWarn) {
+		return
+	}
+	ok, suppressed := a.logGate.Allow(time.Now(), logSuppressWindow)
+	if !ok {
+		return
+	}
+	attrs := make([]any, 0, 8)
+	attrs = append(attrs, "component", string(logging.ComponentStream))
+	if a.sid != "" {
+		attrs = append(attrs, "sid", logging.Field(a.sid))
+	}
+	attrs = append(attrs, "suppressed", suppressed, "error", err)
+	a.logger.Event(slog.LevelWarn, string(EvStreamAckFailed), "SendDataAck failed", attrs...)
 }
 
 // stop 关闭 flusher。幂等，可由 CloseRead 与流清理并发调用。

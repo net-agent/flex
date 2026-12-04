@@ -92,22 +92,26 @@ s.OnContextStop = func(ctx *switcher.Context, duration time.Duration) {
 
 ## 子模块日志级别控制
 
-switcher 内部有 5 个子模块，各自拥有独立的日志级别和 `module` 字段：
+switcher 内部有 5 个子模块，各自拥有独立的日志级别和 `module` 字段。所有记录带
+`component=switcher`；级别过滤、采样 gate、字段清洗等原语来自项目级
+`internal/logging`（见 [docs/logging_design_zh.md](../docs/logging_design_zh.md)）：
 
 | 模块 | 默认级别 | 典型日志内容 |
 |------|---------|-------------|
-| server | Info | 握手失败、attach 失败、连接结束 |
-| registry | Warn | attach/detach、域名替换、IP 冲突 |
-| router | Warn | 路由失败、转发失败、域名解析失败 |
-| context | Warn | forward write 失败 |
-| presence | Warn | presence 通知入队失败、订阅应答失败 |
+| server | Info | server_started/stopped、conn_open/conn_close（含 duration/bytes/reason）、auth_failed/conn_rejected（采样 Warn）、panic |
+| registry | Info | 域名接管、attach 失败原因、IP 冲突 |
+| router | Warn | spoofed 源地址、stream 配额（采样 Warn）；route miss / late ack 为 Debug |
+| context | Warn | send_failed（Debug） |
+| presence | Warn | 订阅拒绝（采样）、事件队列满（采样）、通知入队失败、订阅应答编码失败 |
 
-默认配置下 registry 和 router 的 Info 日志（如每次 attach/detach）会被过滤，避免生产环境海量输出。
+默认配置下 server 的 `conn_open/conn_close` 与 registry 的域名接管事件可见；router/context 的逐包日志（route miss、late ack、send_failed）降为 Debug，默认不输出，只在排障时开启。
+
+完整事件目录、字段字典与采样策略见 [docs/logging_zh.md](../docs/logging_zh.md)。
 
 ### 使用默认配置
 
 ```go
-// server=Info, registry/router/context=Warn
+// server=Info, registry=Info, router/context/presence=Warn
 s := switcher.NewServer("pwd", nil, nil)
 ```
 
@@ -119,6 +123,7 @@ cfg := &switcher.LogConfig{
     Registry: slog.LevelDebug,
     Router:   slog.LevelDebug,
     Context:  slog.LevelDebug,
+    Presence: slog.LevelDebug,
 }
 s := switcher.NewServer("pwd", myLogger, cfg)
 ```
@@ -131,15 +136,25 @@ cfg := &switcher.LogConfig{
     Registry: slog.LevelError,
     Router:   slog.LevelError,
     Context:  slog.LevelError,
+    Presence: slog.LevelError,
 }
 s := switcher.NewServer("pwd", nil, cfg)
 ```
 
+运行期也可以临时调整某个模块的级别：
+
+```go
+s.SetLogLevel("router", slog.LevelDebug)
+```
+
+`&switcher.LogConfig{}` 的零值等于所有模块 Info，不是默认值；请从 `switcher.DefaultLogConfig()` 开始改。
+
 日志输出示例：
 
 ```
-level=INFO msg="context serve ended" module=server ctx_id=3 domain=node-a error="read: connection reset"
-level=WARN msg="route pbuf failed" module=router src_ip=2 dist_ip=99 error="context ip not found"
+level=INFO msg="connection opened" module=server event=conn_open ctx_id=3 domain=node-a ip=2 mac=aa:bb:cc:dd:ee:ff remote_ip=203.0.113.9
+level=WARN msg="connection closed" module=server event=conn_close ctx_id=3 domain=node-a ip=2 duration=1m2s bytes_in=1234 bytes_out=5678 streams=2 reason=write_failed error="link: write failed: ..."
+level=WARN msg="stream quota exceeded" module=router event=quota_denied ctx_id=3 domain=node-a active=9000 limit=8192 suppressed=0
 ```
 
 ## 数据包路由规则
@@ -177,6 +192,7 @@ Router 从每个 Context 读取数据包后按以下规则处理：
 Node 可以向 switcher 订阅一组域名的上下线状态，替代基于 `PingDomain` 的轮询：
 
 - 订阅请求（`CmdSubscribePresence`）的应答携带这些域名的当前状态快照；快照与后续事件在 switcher 侧原子衔接，不存在"查状态到订阅生效之间"的变更空洞
+- 单个订阅请求的快照必须能放进一帧（64KB）；放不下时 switcher 返回错误 ACK（`snapshot too large`），订阅不生效，客户端应分批订阅
 - 之后每次状态迁移（attach / detach / 域名替换）都以 `CmdNotifyPresence` 实时推送给订阅者，事件携带域名、虚拟 IP、MAC、per-domain 版本号和全局单调序号
 - 域名替换时，订阅者按序收到 offline（旧 IP）+ online（新 IP）事件对
 - 订阅关系随订阅者连接消亡，断连后自动清理

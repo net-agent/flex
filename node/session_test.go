@@ -118,12 +118,12 @@ func TestSessionSetLogger(t *testing.T) {
 
 	// nil 不应改变 logger
 	s.SetLogger(nil)
-	assert.Equal(t, original, s.conn.logger)
+	assert.Same(t, original.Slog(), s.conn.logger.Slog())
 
 	// 非 nil 应替换
 	l := slog.Default()
 	s.SetLogger(l)
-	assert.Equal(t, l, s.conn.logger)
+	assert.Same(t, l, s.conn.logger.Slog())
 }
 
 func TestSessionGetNode(t *testing.T) {
@@ -464,7 +464,7 @@ func TestSessionWiresLoggerAndTrace(t *testing.T) {
 	// 首个 Node：logger/trace 已接线
 	n1 := s.GetNode()
 	assert.NotNil(t, n1)
-	assert.Same(t, s.conn.logger, n1.logger, "session logger should be injected into node")
+	assert.Same(t, s.conn.logger.Slog(), n1.logger.Slog(), "session logger should be injected into node")
 	assert.NotNil(t, n1.trace, "session trace should be injected into node")
 
 	servers := getServers()
@@ -485,7 +485,7 @@ func TestSessionWiresLoggerAndTrace(t *testing.T) {
 	n2 := s.GetNode()
 	assert.NotNil(t, n2)
 	assert.NotSame(t, n1, n2, "reconnect should rebuild node")
-	assert.Same(t, s.conn.logger, n2.logger, "session logger should be re-injected after reconnect")
+	assert.Same(t, s.conn.logger.Slog(), n2.logger.Slog(), "session logger should be re-injected after reconnect")
 	assert.NotNil(t, n2.trace, "session trace should be re-injected after reconnect")
 
 	servers = getServers()

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/net-agent/flex/v4/link"
 )
@@ -58,7 +59,7 @@ type connManager struct {
 	done      chan struct{}
 	onceClose sync.Once
 
-	logger *slog.Logger
+	logger *logging.Logger
 	trace  *Trace
 
 	state         atomic.Int32 // SessionState，lock-free 读取
@@ -68,6 +69,10 @@ type connManager struct {
 
 	// epoch 标记当前 Node 连接代数，presence 用它判断快照是否需要权威重置。
 	epoch atomic.Uint64
+
+	// attempts counts connection attempts for log correlation. It is not
+	// reconnects: the latter only counts Online -> Connecting transitions.
+	attempts atomic.Int64
 }
 
 func newConnManager(connector ConnectFunc, cfg SessionConfig) *connManager {
@@ -81,7 +86,7 @@ func newConnManager(connector ConnectFunc, cfg SessionConfig) *connManager {
 		firstReady: make(chan struct{}),
 		trigger:    make(chan struct{}),
 		done:       make(chan struct{}),
-		logger:     slog.Default(),
+		logger:     logging.From(slog.Default()),
 	}
 	m.listeners = newListenerSet(m.done, m.removeListener)
 	m.schedCfg = sched.DefaultSchedulerConfig()
@@ -207,15 +212,30 @@ func (m *connManager) setOnStateChange(fn func(oldState, newState SessionState))
 // 如果 err 非 nil，更新 lastErr；如果 err 为 nil，清空 lastErr。
 // 必须在 m.mu 锁外调用，避免回调中调用 current() 死锁。
 func (m *connManager) setState(newState SessionState, err error) {
+	errText := ""
 	if err != nil {
-		m.lastErr.Store(err.Error())
-	} else {
-		m.lastErr.Store("")
+		errText = err.Error()
 	}
 
-	old := SessionState(m.state.Swap(int32(newState)))
-	if old != newState && m.onStateChange != nil {
-		m.onStateChange(old, newState)
+	for {
+		old := SessionState(m.state.Load())
+		// SessionClosed is terminal. A late serve/attempt goroutine must never
+		// move a closed session back to connecting (this is what produced the
+		// spurious "reconnecting" warning after a normal Close).
+		if old == SessionClosed && newState != SessionClosed {
+			return
+		}
+		if old == newState {
+			m.lastErr.Store(errText)
+			return
+		}
+		if m.state.CompareAndSwap(int32(old), int32(newState)) {
+			m.lastErr.Store(errText)
+			if m.onStateChange != nil {
+				m.onStateChange(old, newState)
+			}
+			return
+		}
 	}
 }
 
@@ -231,7 +251,7 @@ func (m *connManager) setContextConnector(fn ConnectContextFunc) {
 	m.connectorCtx = fn
 }
 
-func (m *connManager) setLogger(l *slog.Logger) {
+func (m *connManager) setLogger(l *logging.Logger) {
 	m.logger = l
 }
 
@@ -287,7 +307,14 @@ const (
 // 连接尝试。单次尝试的全部临时状态（conn/lnk/ip/node）由 connAttempt 持有，
 // 状态流转与用户可见语义见 Session.Serve。
 func (m *connManager) serve() error {
+	if m.stopped() {
+		return nil
+	}
 	m.setState(SessionIdle, nil) // ★ 已进入 Serve loop，等待首次触发
+	m.logAt(slog.LevelInfo, logging.ScopeSession, moduleSession, evSessionStarted, "session started",
+		"connect_timeout_ms", m.getConnectTimeout().Milliseconds(),
+		"backoff_initial_ms", initialBackoff.Milliseconds(),
+		"backoff_max_ms", maxBackoff.Milliseconds())
 
 	// 等待首次使用触发
 	select {
@@ -320,8 +347,8 @@ func (m *connManager) stopped() bool {
 }
 
 // serveNode 在 conn.mu 下安装 Node、重放监听，然后运行到断线。
-// 返回 false 表示安装前 Session 已关闭，调用方负责关闭 node。
-func (m *connManager) serveNode(node *Node) bool {
+// 返回 false 表示 Session 已关闭（安装前或运行期间），调用方负责关闭 node。
+func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bool {
 	// 安装 node 与 Close 必须在同一临界区判定：
 	// 否则 Close 后仍可能装入一个无人关闭的 Node，直到对端断线才释放。
 	m.mu.Lock()
@@ -334,13 +361,26 @@ func (m *connManager) serveNode(node *Node) bool {
 	m.node = node
 	// 新连接代数：下一次快照应用走权威重置路径
 	m.epoch.Add(1)
-	m.listeners.attachAll(node, m.logger)
+	node.epoch = m.epoch.Load()
+	m.listeners.attachAll(node)
 	ready := m.ready
 	m.mu.Unlock()
+
+	// Close may race with installation: it can close the Node between the
+	// unlock above and the first use below. Do not announce Online (or start a
+	// read loop) for a session that is already closing.
+	if m.stopped() {
+		return false
+	}
 
 	m.setState(SessionOnline, nil) // ★ 触发回调：Connecting → Online
 	close(ready)                   // 状态就绪后再唤醒等待者，保证 WaitReady 返回时已 Online
 	m.onceReady.Do(func() { close(m.firstReady) })
+
+	node.logAt(slog.LevelInfo, logging.ScopeSession, moduleSession, evSessionOnline, "session online",
+		"attempt", attempt,
+		"elapsed_ms", time.Since(started).Milliseconds(),
+		"reconnects", m.reconnects.Load())
 
 	if m.hooks.onOnline != nil {
 		go m.hooks.onOnline(node)
@@ -353,10 +393,46 @@ func (m *connManager) serveNode(node *Node) bool {
 	m.ready = make(chan struct{}) // 为下一轮重连准备新的 ready channel
 	m.mu.Unlock()
 
+	// Close() 会先关闭 done，再关闭 Node；因此主动关闭时这里应静默退出，
+	// 不能增加 reconnect 计数、迁移状态或打印“断线重连”。
+	if m.stopped() {
+		return false
+	}
+
 	m.reconnects.Add(1)
 	m.setState(SessionConnecting, serveErr) // ★ 触发回调：Online → Connecting
+	if m.stopped() {
+		return false
+	}
 
-	m.logger.Warn("node disconnected, reconnecting...", "error", serveErr)
+	reason, level := nodeStopReason(node, serveErr)
+	summary, hasSummary := node.lastStopSummary()
+	if hasSummary && summary.Reason != "" {
+		reason = summary.Reason
+	}
+	info := node.GetInfo()
+	attrs := []any{
+		"reason", reason,
+		"duration_ms", time.Since(node.startedAt).Milliseconds(),
+		"bytes_in", info.BytesRead,
+		"bytes_out", info.BytesWritten,
+		"streams", node.activeStreamCount(),
+		"listeners", len(node.GetListeners()),
+	}
+	if hasSummary {
+		attrs = []any{
+			"reason", reason,
+			"duration_ms", summary.Uptime.Milliseconds(),
+			"bytes_in", summary.BytesIn,
+			"bytes_out", summary.BytesOut,
+			"streams", summary.Streams,
+			"listeners", summary.Listeners,
+		}
+	}
+	if serveErr != nil && level >= slog.LevelWarn {
+		attrs = append(attrs, "error", serveErr)
+	}
+	node.logAt(level, logging.ScopeSession, moduleSession, evSessionOffline, "node disconnected", attrs...)
 	return true
 }
 
@@ -365,12 +441,31 @@ func (m *connManager) close() error {
 		m.cancel() // 中断连接/握手阶段
 		close(m.done)
 		m.mu.Lock()
-		if m.node != nil {
-			m.node.Close()
+		node := m.node
+		var streams, listeners int
+		if node != nil {
+			streams = node.activeStreamCount()
+			listeners = len(node.GetListeners())
+			node.setCloseReason("session_closed")
+			node.Close()
 			m.node = nil
 		}
 		m.mu.Unlock()
 		m.setState(SessionClosed, nil) // ★ 触发回调
+
+		attrs := []any{
+			"reason", "session_closed",
+			"reconnects", m.reconnects.Load(),
+		}
+		if node != nil {
+			attrs = append(attrs,
+				"uptime_ms", time.Since(node.startedAt).Milliseconds(),
+				"streams", streams,
+				"listeners", listeners)
+			node.logAt(slog.LevelInfo, logging.ScopeSession, moduleSession, evSessionClosed, "session closed", attrs...)
+		} else {
+			m.logAt(slog.LevelInfo, logging.ScopeSession, moduleSession, evSessionClosed, "session closed", attrs...)
+		}
 	})
 	return nil
 }

@@ -319,12 +319,17 @@ node := sess.GetNode()                 // current *Node (may be nil); all Node
 ```
 
 `sess.SetLogger` / `sess.SetTrace` are re-injected into the rebuilt `Node`
-after every reconnect, so configuration survives reconnects.
+after every reconnect, so configuration survives reconnects. Node logs are
+split by `scope=session/link/control/stream`; stream records carry `link_id`
+and `sid`. Event catalog and fields: [node_logging_zh.md](node_logging_zh.md).
+Project-wide logging module and cross-package conventions:
+[logging_design_zh.md](logging_design_zh.md).
 
 ### Switcher Observability
 
 ```go
-stats := srv.GetStats()   // active_connections, total_contexts, uptime_seconds
+stats := srv.GetStats()   // active_connections, total_contexts, uptime_seconds,
+                          // and spoofed/route_miss/late_ack/send_failed/quota_denied counters
 clients := srv.GetClients() // online agents: domain, IP, mac, connected_at,
                             // per-client stream count, bytes in/out, last RTT
 
@@ -333,7 +338,9 @@ srv.OnContextStop  = func(ctx *switcher.Context, d time.Duration) { /* detached 
 ```
 
 Log verbosity is configurable per module with `switcher.LogConfig`
-(server/registry/router/context levels), passed to `NewServer`.
+(server/registry/router/context/presence levels), passed to `NewServer`. Use
+`srv.SetLogLevel("router", slog.LevelDebug)` to adjust a module at runtime;
+see [logging_zh.md](logging_zh.md) for the event catalog.
 
 ### Example: Exposing State over HTTP
 
