@@ -28,8 +28,7 @@ type presenceState struct {
 	watched   map[string]struct{}
 	handler   func(packet.PresenceEvent)
 	view      PresenceView
-	viewEpoch uint64   // 由 mu 保护
-	resyncing sync.Map // domain → struct{}，缺口重同步去重
+	viewEpoch uint64 // 由 mu 保护
 }
 
 func newPresenceState(deps presenceDeps) *presenceState {
