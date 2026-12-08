@@ -205,15 +205,29 @@ func (l *Link) wrapReadErr(err error) error {
 	return fmt.Errorf("%w: %w (cause: %v)", ErrWriteFailed, err, werr)
 }
 
+// payloadReader is the optional zero-copy read extension for transports.
+// Transports that do not implement it are served by ReadPayload below.
+type payloadReader interface {
+	ReadPayloadInto([]byte) error
+}
+
 // readPayload reads exactly n bytes, preferring the caller-buffer extension to
 // avoid a per-packet allocation. The returned buffer is owned by the link pool
 // and must be released with putPayload (the frame release callback does it).
 func (l *Link) readPayload(n int) ([]byte, error) {
 	if n <= 0 {
-		return nil, nil
+		// A header-only frame still has to be drained: the message transports
+		// cache the (empty) body until ReadPayload(0)/ReadPayloadInto(nil),
+		// and the next ReadHeader fails with ErrFrameNotConsumed otherwise.
+		// AckPushStreamData and CloseStream are common header-only frames.
+		if pr, ok := l.t.(payloadReader); ok {
+			return nil, pr.ReadPayloadInto(nil)
+		}
+		_, err := l.t.ReadPayload(0)
+		return nil, err
 	}
 	b := l.getPayload(n)
-	if pr, ok := l.t.(interface{ ReadPayloadInto([]byte) error }); ok {
+	if pr, ok := l.t.(payloadReader); ok {
 		if err := pr.ReadPayloadInto(b); err != nil {
 			l.putPayload(b)
 			return nil, err
