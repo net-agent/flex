@@ -1,10 +1,13 @@
 package switcher
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"sync/atomic"
+	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -15,7 +18,7 @@ var (
 
 type packetRouter struct {
 	registry *contextRegistry
-	logger   *slog.Logger
+	logger   *logging.Logger
 
 	// maxStreams 是单节点活跃流数量上限（0=不限），由 Server 的 Limits 注入。
 	maxStreams atomic.Int32
@@ -24,7 +27,7 @@ type packetRouter struct {
 func newPacketRouter(registry *contextRegistry, logger *slog.Logger) *packetRouter {
 	return &packetRouter{
 		registry: registry,
-		logger:   logger,
+		logger:   logging.From(logger),
 	}
 }
 
@@ -36,9 +39,13 @@ func (rt *packetRouter) serve(ctx *Context) error {
 			return err
 		}
 		if err := rt.checkSource(ctx, f); err != nil {
-			rt.logger.Warn("drop packet with spoofed source",
-				"ctx_id", ctx.id, "ctx_ip", ctx.IP, "src_ip", f.Src().IP,
-				"dist_ip", f.Dst().IP, "cmd", f.Cmd())
+			ctx.drops.spoofed.Add(1)
+			if ok, suppressed := ctx.spoofedGate.Allow(time.Now(), time.Minute); ok {
+				rt.logger.Event(slog.LevelWarn, string(EvSpoofedSource), "drop packet with spoofed source",
+					"ctx_id", ctx.id, "domain", ctx.Domain, "ip", ctx.IP,
+					"src_ip", f.Src().IP, "dst_ip", f.Dst().IP, "cmd", f.Cmd().String(),
+					"suppressed", suppressed)
+			}
 			f.Release()
 			continue
 		}
@@ -46,7 +53,7 @@ func (rt *packetRouter) serve(ctx *Context) error {
 
 		if f.Dst().IP != wire.MaxIP {
 			// 需要保证发送顺序，不能使用协程并行
-			rt.forward(f)
+			rt.forward(ctx, f)
 			continue
 		}
 
@@ -67,16 +74,23 @@ func (rt *packetRouter) checkSource(ctx *Context, f *wire.Frame) error {
 
 // forward forwards a frame to its destination by IP lookup. On success the
 // destination's Context.SendFrame takes ownership; on failure it is released.
-func (rt *packetRouter) forward(f *wire.Frame) {
+func (rt *packetRouter) forward(ctx *Context, f *wire.Frame) {
 	dist, err := rt.registry.lookupByIP(f.Dst().IP)
 	if err != nil {
-		rt.logger.Warn("route frame failed", "src_ip", f.Src().IP, "dist_ip", f.Dst().IP, "cmd", f.Cmd(), "error", err)
+		ctx.drops.routeMiss.Add(1)
+		if rt.logger.Enabled(context.Background(), slog.LevelDebug) {
+			if ok, suppressed := ctx.routeMissGate.Allow(time.Now(), time.Second); ok {
+				rt.logger.Event(slog.LevelDebug, string(EvRouteMiss), "route frame failed",
+					"ctx_id", ctx.id, "domain", ctx.Domain, "src_ip", f.Src().IP, "dst_ip", f.Dst().IP,
+					"cmd", f.Cmd().String(), "suppressed", suppressed, "error", err)
+			}
+		}
 		f.Release()
 		return
 	}
-	if err := dist.SendFrame(f); err != nil {
-		rt.logger.Warn("forward to dist failed", "src_ip", f.Src().IP, "dist_ip", f.Dst().IP, "error", err)
-	}
+	// A send failure is logged once in Context.SendFrame (event=send_failed),
+	// so no per-call "forward failed" record is emitted here.
+	_ = dist.SendFrame(f)
 }
 
 // dispatch handles frames addressed to the switcher itself. It owns f.
@@ -123,9 +137,8 @@ func (rt *packetRouter) handlePingDomain(caller *Context, f *wire.Frame) {
 			return
 		}
 		f.Release()
-		if err := caller.SendFrame(reply); err != nil {
-			rt.logger.Warn("ping reply failed", "ctx_id", caller.id, "domain", caller.Domain, "error", err)
-		}
+		// Failed writes are reported by Context.SendFrame (send_failed).
+		_ = caller.SendFrame(reply)
 		return
 	}
 
@@ -136,9 +149,7 @@ func (rt *packetRouter) handlePingDomain(caller *Context, f *wire.Frame) {
 		if buildErr != nil {
 			return
 		}
-		if sendErr := caller.SendFrame(reply); sendErr != nil {
-			rt.logger.Warn("ping error reply failed", "ctx_id", caller.id, "domain", caller.Domain, "error", sendErr)
-		}
+		_ = caller.SendFrame(reply)
 		return
 	}
 
@@ -152,16 +163,21 @@ func (rt *packetRouter) handlePingDomain(caller *Context, f *wire.Frame) {
 	if err != nil {
 		return
 	}
-	if err := dist.SendFrame(fwd); err != nil {
-		rt.logger.Warn("ping forward failed", "ctx_id", dist.id, "domain", dist.Domain, "error", err)
-	}
+	_ = dist.SendFrame(fwd)
 }
 
 // handleAckPingDomain delivers a ping response back to the waiting caller.
 // 投递成功时所有权转移给 ping 等待方；未投递（无等待者或等待方已超时）在此归还。
 func (rt *packetRouter) handleAckPingDomain(caller *Context, f *wire.Frame) {
 	if !caller.deliverPingResponse(f.Dst().Port, f) {
-		rt.logger.Warn("port not found", "ctx_id", caller.id, "domain", caller.Domain, "port", f.Dst().Port)
+		caller.drops.lateAck.Add(1)
+		if rt.logger.Enabled(context.Background(), slog.LevelDebug) {
+			if ok, suppressed := caller.lateAckGate.Allow(time.Now(), time.Second); ok {
+				rt.logger.Event(slog.LevelDebug, string(EvLateAck), "late ping ack dropped",
+					"ctx_id", caller.id, "domain", caller.Domain,
+					"port", f.Dst().Port, "suppressed", suppressed)
+			}
+		}
 		f.Release()
 	}
 }
@@ -170,17 +186,20 @@ func (rt *packetRouter) handleAckPingDomain(caller *Context, f *wire.Frame) {
 // request. It owns f.
 func (rt *packetRouter) handleOpenStream(caller *Context, f *wire.Frame) {
 	if limit := rt.maxStreams.Load(); limit > 0 && caller.streamCount() > limit {
-		rt.logger.Warn("stream quota exceeded",
-			"ctx_id", caller.id, "domain", caller.Domain, "active", caller.streamCount(), "limit", limit)
+		caller.drops.quotaDenied.Add(1)
+		if ok, suppressed := caller.quotaGate.Allow(time.Now(), time.Minute); ok {
+			rt.logger.Event(slog.LevelWarn, string(EvQuotaDenied), "stream quota exceeded",
+				"ctx_id", caller.id, "domain", caller.Domain,
+				"active", caller.streamCount(), "limit", limit,
+				"suppressed", suppressed)
+		}
 		ack := packet.OpenStreamACK{Error: errStreamQuota.Error()}
 		reply, err := wire.NewControl(wire.AckOpenStream, f.Dst(), f.Src(), ack.Encode())
 		f.Release()
 		if err != nil {
 			return
 		}
-		if err := caller.SendFrame(reply); err != nil {
-			rt.logger.Warn("stream quota reply failed", "ctx_id", caller.id, "error", err)
-		}
+		_ = caller.SendFrame(reply)
 		return
 	}
 
@@ -188,16 +207,22 @@ func (rt *packetRouter) handleOpenStream(caller *Context, f *wire.Frame) {
 
 	distCtx, err := rt.registry.lookupByDomain(req.Domain)
 	if err != nil {
-		rt.logger.Warn("resolve domain failed", "caller_id", caller.id, "caller_domain", caller.Domain, "target_domain", req.Domain, "error", err)
+		caller.drops.routeMiss.Add(1)
+		if rt.logger.Enabled(context.Background(), slog.LevelDebug) {
+			if ok, suppressed := caller.routeMissGate.Allow(time.Now(), time.Second); ok {
+				rt.logger.Event(slog.LevelDebug, string(EvRouteMiss), "resolve domain failed",
+					"ctx_id", caller.id, "domain", caller.Domain,
+					"target_domain", logging.Field(req.Domain),
+					"suppressed", suppressed, "error", err)
+			}
+		}
 		ack := packet.OpenStreamACK{Error: errResolveDomainFailed.Error()}
 		reply, buildErr := wire.NewControl(wire.AckOpenStream, f.Dst(), f.Src(), ack.Encode())
 		f.Release()
 		if buildErr != nil {
 			return
 		}
-		if sendErr := caller.SendFrame(reply); sendErr != nil {
-			rt.logger.Warn("open-stream error reply failed", "ctx_id", caller.id, "domain", caller.Domain, "error", sendErr)
-		}
+		_ = caller.SendFrame(reply)
 		return
 	}
 
@@ -212,7 +237,5 @@ func (rt *packetRouter) handleOpenStream(caller *Context, f *wire.Frame) {
 	if err != nil {
 		return
 	}
-	if err := distCtx.SendFrame(next); err != nil {
-		rt.logger.Warn("open-stream forward failed", "ctx_id", distCtx.id, "domain", distCtx.Domain, "error", err)
-	}
+	_ = distCtx.SendFrame(next)
 }

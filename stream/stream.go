@@ -1,11 +1,14 @@
 package stream
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/net-agent/flex/v4/internal/logging"
 )
 
 type Direction int
@@ -68,7 +71,9 @@ type Stream struct {
 	onDetachMu sync.RWMutex
 	onDetachFn func()
 
-	logger *slog.Logger
+	logger   *logging.Logger
+	sid      string       // human-readable src->dst label used by logs
+	dropGate logging.Gate // rate gate for dropped-frame Debug records
 }
 
 func (s *Stream) GetState() *State {
@@ -144,12 +149,12 @@ func newStream(initialWindowSize int32, mkSender func(*int32) *sender) *Stream {
 		closeCh:         make(chan struct{}),
 		closeAckCh:      make(chan struct{}, 1),
 		closeAckTimeout: DefaultCloseAckTimeout,
-		logger:          slog.Default(),
+		logger:          logging.From(slog.Default()),
 	}
 	s.sender = mkSender(&state.SentBufferCount)
 	s.acks = newAckTracker(s.sender.SendDataAck, func(n int64) {
 		atomic.AddInt64(&s.state.SentAckTotal, n)
-	}, s.logger)
+	}, s.logger.Slog())
 	return s
 }
 
@@ -222,12 +227,54 @@ func (s *Stream) SetRemoteDomain(domain string) {
 	s.stateMu.Unlock()
 }
 func (s *Stream) SetLogger(l *slog.Logger) {
-	if l != nil {
-		s.logger = l
-		if s.acks != nil {
-			s.acks.logger = l
-		}
+	if l == nil {
+		return
 	}
+	s.logger = logging.From(l)
+	if s.acks != nil {
+		s.acks.logger = s.logger
+	}
+}
+
+// SetSID sets the human-readable SID label ("src->dst") used in stream logs.
+// The StreamHub sets it when a stream is attached; call it before the stream
+// is used. It is intentionally a label, not the routing key: the hub keys
+// streams by the packed uint64 SID.
+func (s *Stream) SetSID(sid string) {
+	s.sid = sid
+	if s.acks != nil {
+		s.acks.sid = sid
+	}
+}
+
+// logSuppressWindow is the per-stream window for repeated drop and ack-failure
+// records (dropped frames at Debug, failed ACKs at Warn). Overflow is a
+// one-shot incident and is deliberately not gated.
+const logSuppressWindow = time.Second
+
+// logEnabled reports whether the configured logger accepts level. Hot paths
+// should check it before touching a sampling gate so records the handler would
+// discard anyway do not pollute suppressed counts.
+func (s *Stream) logEnabled(level slog.Level) bool {
+	return s != nil && s.logger != nil && s.logger.Slog().Enabled(context.Background(), level)
+}
+
+// logAt emits a stream-package record with component=stream and the stream SID
+// label attached. Node injects a logger that also carries
+// link_id/domain/epoch/stream_index; SetSID lets standalone streams add sid
+// without duplicate JSON keys. The level check happens before attributes are
+// built so disabled records stay cheap.
+func (s *Stream) logAt(level slog.Level, event Event, msg string, attrs ...any) {
+	if !s.logEnabled(level) {
+		return
+	}
+	base := make([]any, 0, len(attrs)+4)
+	base = append(base, "component", string(logging.ComponentStream))
+	if s.sid != "" {
+		base = append(base, "sid", logging.Field(s.sid))
+	}
+	base = append(base, attrs...)
+	s.logger.Event(level, string(event), msg, base...)
 }
 
 func directionStr(d Direction) string {

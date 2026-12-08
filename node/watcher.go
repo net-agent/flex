@@ -2,11 +2,13 @@ package node
 
 import (
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/pending"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
@@ -38,9 +40,8 @@ type Watcher struct {
 	resyncing sync.Map // domain → struct{}，缺口重同步去重
 }
 
-func (w *Watcher) init(host *Node) {
-	w.host = host
-	w.portm, _ = idpool.New(1, 0xffff)
+func newWatcher(host *Node, portm *idpool.Pool) *Watcher {
+	return &Watcher{host: host, portm: portm}
 }
 
 // SetHandler 设置 presence 事件回调，可在运行期间替换。
@@ -86,49 +87,21 @@ func (w *Watcher) subscribe(op byte, timeout time.Duration, domains ...string) (
 		return nil, ErrTooManyDomains
 	}
 
-	port, err := w.portm.Allocate()
-	if err != nil {
-		w.host.tracePortExhausted("watcher", err) // watcher 使用独立的端口池
-		return nil, err
-	}
-	defer w.portm.Release(port)
-
-	ch, err := w.pending.Register(port)
-	if err != nil {
-		return nil, err
-	}
-	defer w.pending.Remove(port)
-
 	req := packet.SubscribeRequest{Op: op, Domains: domains}
-	f, err := wire.NewControl(
-		wire.CmdSubscribePresence,
-		wire.Addr{IP: w.host.GetIP(), Port: port},
-		wire.SwitcherAddr,
-		req.Encode(),
-	)
-	if err != nil {
-		return nil, err
-	}
-	if err = w.host.SendFrame(f); err != nil {
-		atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-		return nil, err
-	}
-
-	select {
-	case res, ok := <-ch:
-		if !ok {
+	return controlRoundTrip(w.host, w.portm, &w.pending, controlRequest{
+		cmd:     wire.CmdSubscribePresence,
+		dst:     wire.SwitcherAddr,
+		payload: req.Encode(),
+		timeout: timeout,
+	}, controlPolicy{
+		poolName:   "watcher", // watcher 使用独立的端口池
+		module:     modulePresence,
+		op:         "watch",
+		timeoutErr: ErrWatchTimeout,
+		onFailure: func(callStage) {
 			atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-			return nil, ErrWatchTimeout
-		}
-		if res.Err != nil {
-			atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-			return nil, res.Err
-		}
-		return res.Val, nil
-	case <-time.After(timeout):
-		atomic.AddInt64(&w.host.failures.WatchFailed, 1)
-		return nil, ErrWatchTimeout
-	}
+		},
+	})
 }
 
 // handleAckFrame handles a subscribe ACK. It is a control-lane handler.
@@ -147,7 +120,9 @@ func (w *Watcher) handleNotifyFrame(f *wire.Frame) error {
 	ev := packet.DecodePresenceEvent(f.Payload())
 	applied, gap := w.view.applyEvent(ev)
 	if gap {
-		w.host.logger.Warn("presence event gap detected, resync", "domain", ev.Domain, "version", ev.Version)
+		w.host.logAt(slog.LevelWarn, logging.ScopeControl, moduleWatcher, evPresenceGap,
+			"presence event gap detected, resync",
+			"domain", logging.Field(ev.Domain), "version", ev.Version)
 		w.resync(ev.Domain)
 		return nil
 	}
@@ -160,26 +135,6 @@ func (w *Watcher) handleNotifyFrame(f *wire.Frame) error {
 	return nil
 }
 
-// handleAckSubscribePresence is the legacy packet.Buffer adapter.
-func (w *Watcher) handleAckSubscribePresence(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = w.handleAckFrame(f)
-	f.Release()
-}
-
-// handleCmdNotifyPresence is the legacy packet.Buffer adapter.
-func (w *Watcher) handleCmdNotifyPresence(pbuf *packet.Buffer) {
-	f, err := bufferToFrame(pbuf)
-	if err != nil {
-		return
-	}
-	_ = w.handleNotifyFrame(f)
-	f.Release()
-}
-
 // resync 对指定域名发起一次 Watch 重同步（异步、按域名去重）。
 // TCP 有序可靠的承载下缺口理论上不应出现，此为自愈兜底。
 func (w *Watcher) resync(domain string) {
@@ -189,7 +144,11 @@ func (w *Watcher) resync(domain string) {
 	go func() {
 		defer w.resyncing.Delete(domain)
 		if _, err := w.Watch(time.Second*5, domain); err != nil {
-			w.host.logger.Warn("presence resync failed", "domain", domain, "error", err)
+			w.host.logAt(slog.LevelWarn, logging.ScopeControl, moduleWatcher, evPresenceResyncFail,
+				"presence resync failed", "domain", logging.Field(domain), "error", err)
+			return
 		}
+		w.host.logAt(slog.LevelDebug, logging.ScopeControl, moduleWatcher, evPresenceResync,
+			"presence resync completed", "domain", logging.Field(domain))
 	}()
 }

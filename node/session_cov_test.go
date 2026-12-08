@@ -36,7 +36,7 @@ func TestSessionFrameTapLifecycle(t *testing.T) {
 	})
 
 	serveErr := make(chan error, 1)
-	s.ensureServing()
+	s.conn.enable()
 	go func() { serveErr <- s.Serve() }()
 	t.Cleanup(func() {
 		s.Close()
@@ -132,7 +132,7 @@ func TestSessionWatchUnwatchErrorPassThrough(t *testing.T) {
 	s.SetLogger(slog.New(slog.DiscardHandler))
 
 	serveErr := make(chan error, 1)
-	s.ensureServing()
+	s.conn.enable()
 	go func() { serveErr <- s.Serve() }()
 	t.Cleanup(func() {
 		s.Close()
@@ -149,17 +149,17 @@ func TestSessionWatchUnwatchErrorPassThrough(t *testing.T) {
 	_, err := s.Watch(time.Second, domains...)
 	assert.ErrorIs(t, err, ErrTooManyDomains, "node-level watch error must be passed through")
 
-	s.presenceMu.RLock()
-	watched := len(s.watched)
-	s.presenceMu.RUnlock()
+	s.pres.mu.RLock()
+	watched := len(s.pres.watched)
+	s.pres.mu.RUnlock()
 	assert.Equal(t, len(domains), watched, "intent is recorded even when the subscribe fails")
 
 	err = s.Unwatch(time.Second, domains...)
 	assert.ErrorIs(t, err, ErrTooManyDomains, "node-level unwatch error must be passed through")
 
-	s.presenceMu.RLock()
-	assert.Empty(t, s.watched)
-	s.presenceMu.RUnlock()
+	s.pres.mu.RLock()
+	assert.Empty(t, s.pres.watched)
+	s.pres.mu.RUnlock()
 }
 
 func TestSessionResyncPresenceSnapshot(t *testing.T) {
@@ -168,7 +168,7 @@ func TestSessionResyncPresenceSnapshot(t *testing.T) {
 	s.SetLogger(slog.New(slog.DiscardHandler))
 
 	serveErr := make(chan error, 1)
-	s.ensureServing()
+	s.conn.enable()
 	go func() { serveErr <- s.Serve() }()
 	t.Cleanup(func() {
 		s.Close()
@@ -200,7 +200,7 @@ func TestSessionResyncPresenceSnapshot(t *testing.T) {
 	fsw.mu.Unlock()
 
 	// Drive a gap event at the Session view (v1 -> v3) to trigger resyncPresence.
-	s.dispatchPresence(packet.PresenceEvent{Domain: "target", Version: 3, Online: false, IP: 7})
+	s.pres.dispatch(packet.PresenceEvent{Domain: "target", Version: 3, Online: false, IP: 7})
 
 	st := waitSessionView(t, s, "target", 3)
 	assert.False(t, st.Online, "snapshot from resync should replace the stale view")
@@ -214,11 +214,11 @@ func TestSessionResyncPresenceFailure(t *testing.T) {
 
 	n := New(nil) // no link: the resync Watch fails
 	t.Cleanup(func() { _ = n.Close() })
-	s.mu.Lock()
-	s.node = n
-	s.mu.Unlock()
+	s.conn.mu.Lock()
+	s.conn.node = n
+	s.conn.mu.Unlock()
 
-	s.resyncPresence("target")
+	s.pres.resync("target")
 
 	assert.True(t, h.contains("presence resync failed"))
 	assert.Empty(t, s.ListPresence())
@@ -229,14 +229,14 @@ func TestSessionResubscribePresenceFailure(t *testing.T) {
 	s := NewSession(nil, SessionConfig{})
 	s.SetLogger(slog.New(h))
 
-	s.presenceMu.Lock()
-	s.watched["target"] = struct{}{}
-	s.presenceMu.Unlock()
+	s.pres.mu.Lock()
+	s.pres.watched["target"] = struct{}{}
+	s.pres.mu.Unlock()
 
 	n := New(nil) // no link: the resubscribe Watch fails
 	t.Cleanup(func() { _ = n.Close() })
 
-	s.resubscribePresence(n)
+	s.pres.onNodeOnline(n)
 
 	assert.True(t, h.contains("presence resubscribe failed"))
 	assert.Empty(t, s.ListPresence())
@@ -257,7 +257,7 @@ func TestSessionServeBackoffDoubles(t *testing.T) {
 			return nil, errors.New("boom")
 		}, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()
@@ -296,7 +296,7 @@ func TestSessionServeNilConnectorResult(t *testing.T) {
 			return nil, nil
 		}, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()
@@ -330,7 +330,7 @@ func TestSessionServeHandshakeFailureBackoff(t *testing.T) {
 			return failingTransportConn{}, nil
 		}, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()
@@ -402,7 +402,7 @@ func TestSessionServeBackoffResetsAfterSuccessfulConnect(t *testing.T) {
 
 		s := NewSession(connector, testSessionConfig())
 		s.SetLogger(slog.New(slog.DiscardHandler))
-		s.ensureServing()
+		s.conn.enable()
 
 		done := make(chan error, 1)
 		go func() { done <- s.Serve() }()

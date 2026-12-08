@@ -91,12 +91,24 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
 
 ## Node
 
-- `Node` 持有 `*link.Link`；`SendFrame` 对本地目标走 dispatcher，对远程目标走 link。
+- `newNodeWithLink` 是组装根：集中创建三个端口域（shared / ping / watch），按依赖顺序显式构造组件
+  （dispatcher 最后构造，因为它要把其余组件的 handler 注册进命令表），并注入心跳探活回调。
+- `Node` 持有 `*link.Link`；`SendFrame` 对本地目标（`dst.IP==0` 或本节点 IP）走 dispatcher，
+  对远程目标走 link。控制帧走同步写；`Close/AckClose` 留在 per-SID 异步队列，避免 close 越过已排队的数据。
 - `Dispatcher` 把帧分到 cmd/data lane；内置命令全部是 frame handler：
   - data：`PushStreamData` → `StreamHub.handleData`；`AckPushStreamData` → `handleAckData`；`AckOpenStream` → Dialer；`Close/AckClose` → StreamHub。
   - control：`OpenStream` → ListenHub；`Ping/AckPing` → Pinger；`Subscribe/Notify` → Watcher。
+  - 所有权：data lane 的 handler 消费并释放 frame；control lane 的 handler 不得保留或释放，由 dispatcher 统一释放。
+- `dial`/`ping`/`watch` 共用 `controlcall.go` 的请求/应答骨架：分配本地端口 → 注册 pending →
+  发送控制帧 → 等待应答/超时/拒绝 → 释放端口（dial 成功后端口所有权转给 stream）。
 - `Stream` 用 `stream.Endpoint` 发送 data/ack/close；接收队列持有 `*wire.Frame`，大包零拷贝、小包合并。
-- `Session` 负责懒连接/指数退避重连，每次重连用 `link.Dialer` 重新握手，并在新 Node 上恢复 listener/presence 意图。
+- `Session` 是 Node 之上的重连层，拆为三个单元：
+  - `connManager`：退避循环/当前 Node/冷启动门控/链路配置/状态迁移；`mu` 同时保护 `node`/`ready`/`listeners`，
+    保证 Node 安装与关闭、监听重放与注册互斥；单次尝试由内部的 `connAttempt` 承载
+    （连接 → 握手 → 建 Node → 交给 connManager 安装并运行）；
+  - `listenerSet`：跨重连存活的端口监听意图与 bridge（方法在 `connManager.mu` 下调用）；
+  - `presenceState`：跨重连存活的订阅意图、本地视图与 epoch reconcile。
+  详见 [node 审阅地图](node_review_map_zh.md)。
 
 ## Switcher
 
@@ -114,7 +126,8 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
 
 ## 兼容层
 
-- `packet.Conn`/`packet.Buffer`、`stream.New`/`NewDialStream`/`NewAcceptStream`、`Node.WriteBuffer`、`Dispatcher.RegisterCmdHandler` 保留为源码兼容 API；内置热路径已使用 `wire.Frame`。
+- `packet.Conn`/`packet.Buffer`、`stream.New`/`NewDialStream`/`NewAcceptStream`、`Node.WriteBuffer`、`Dispatcher.RegisterCmdHandler` 保留为源码兼容 API；内置热路径只走 `wire.Frame`。
+- 旧的 handler 级 `packet.Buffer` 适配层已删除；旧对端只在 `link.NewPacketTransport`（及 `Link.Config.LegacyWire`）的字节层转换，handler 不做二次转换。
 - `packet` 传输同时实现 `internal/framing.Transport`；内置 Node/Switcher 通过该视图读写，第三方 `packet.Conn` 走复制 fallback（`link.NewPacketTransport`）。
 - `node.New` 直连模式仍是明文 legacy wire（`Link.Config.LegacyWire`）；只有 `Connect`/`Session`/`Switcher` 使用 v4。
 - `SetEnableFairConn` 保留为 no-op；公平调度始终由 `link` 启用。
@@ -125,3 +138,5 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
 - `link/secure_test.go`：握手固定长度、控制 payload 不明文、数据 payload 原样、错误 PSK、重放拒绝。
 - `link/fair_test.go`：成本计费/包数策略的每轮批量上限。
 - `node`/`switcher`/`test/integration`：64MB 大流、调度公平性、presence、重连。
+- `scripts/check-docs.sh`：文档陈旧 API、node 审阅地图覆盖、examples 编译与 Example 输出。
+- 包内结构、锁域、不变量与改动影响面见 [node 审阅地图](node_review_map_zh.md)。

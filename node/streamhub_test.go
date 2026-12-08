@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
-	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/stream"
 	"github.com/stretchr/testify/assert"
 )
@@ -27,20 +26,17 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, msg
 }
 
 func TestGetStreamBySID(t *testing.T) {
-	hub := &StreamHub{}
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 	var err error
 
 	// 测试分支：stream not found
 	_, err = hub.getStream(100)
 	assert.Equal(t, err, errStreamNotFound, "cover test: errStreamNotFound")
 
-	// 测试分支：convert failed (detachStream)
+	// 测试分支：convert failed
 	hub.streams.Store(uint64(100), 1234)
-	_, err = hub.detachStream(100)
+	_, err = hub.getStream(100)
 	assert.Equal(t, err, errInvalidStreamType, "cover test: errInvalidStreamType")
-
-	_, loaded := hub.streams.Load(uint64(100))
-	assert.False(t, loaded, "test detachStream deletes entry")
 
 	// 测试分支：正常通过
 	s := stream.New(nil, 0)
@@ -49,26 +45,8 @@ func TestGetStreamBySID(t *testing.T) {
 	assert.Nil(t, err, "test getStream")
 	assert.Equal(t, retStream, s, "retStream should equal to s")
 
-	_, loaded = hub.streams.Load(uint64(200))
+	_, loaded := hub.streams.Load(uint64(200))
 	assert.True(t, loaded, "getStream should not delete entry")
-
-	// 测试分支：detachStream 正常通过
-	retStream, err = hub.detachStream(uint64(200))
-	assert.Nil(t, err, "test detachStream")
-	assert.Equal(t, retStream, s, "retStream should equal to s")
-
-	_, loaded = hub.streams.Load(uint64(200))
-	assert.False(t, loaded, "detachStream should delete entry")
-}
-
-func TestHandleErr_SIDNotFound(t *testing.T) {
-	d := &StreamHub{}
-	pbuf := packet.NewBufferWithCmd(0)
-
-	d.handleCmdPushStreamData(pbuf)
-	d.handleAckPushStreamData(pbuf)
-	d.handleCmdCloseStream(pbuf)
-	d.handleAckCloseStream(pbuf)
 }
 
 func TestStreamList(t *testing.T) {
@@ -161,8 +139,7 @@ func TestAttachStream_OnDetachReleasesPortAndRecordsState(t *testing.T) {
 	pool, err := idpool.New(1000, 1000)
 	assert.Nil(t, err)
 
-	hub := &StreamHub{}
-	hub.init(nil, pool)
+	hub := newStreamHub(newTestNode(t), pool)
 
 	port, err := pool.Allocate()
 	assert.Nil(t, err)
@@ -204,8 +181,7 @@ func TestAttachStream_OnDetachDoesNotDeleteReusedSID(t *testing.T) {
 	pool, err := idpool.New(1000, 1001)
 	assert.Nil(t, err)
 
-	hub := &StreamHub{}
-	hub.init(nil, pool)
+	hub := newStreamHub(newTestNode(t), pool)
 
 	sid := uint64(888)
 
@@ -233,8 +209,7 @@ func TestAttachStream_OnDetachDoesNotDeleteReusedSID(t *testing.T) {
 }
 
 func TestGetClosedStatesIncremental(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	// 空缓冲区：无数据，pos 保持 0
 	states, pos := hub.GetClosedStates(0)
@@ -263,8 +238,7 @@ func TestGetClosedStatesIncremental(t *testing.T) {
 }
 
 func TestGetClosedStatesRingWrap(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	for i := 0; i < maxClosedStates+10; i++ {
 		hub.recordClosedState(&stream.State{Index: int32(i)})
@@ -282,8 +256,7 @@ func TestGetClosedStatesRingWrap(t *testing.T) {
 }
 
 func TestCloseStreamByIndex(t *testing.T) {
-	hub := &StreamHub{}
-	hub.init(nil, nil)
+	hub := newStreamHub(newTestNode(t), newTestPool(t))
 
 	s := stream.New(nil, 0)
 	index := s.GetState().Index

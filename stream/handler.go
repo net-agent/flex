@@ -2,7 +2,9 @@ package stream
 
 import (
 	"errors"
+	"log/slog"
 	"sync/atomic"
+	"time"
 
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
@@ -30,24 +32,31 @@ func (s *Stream) HandleData(f *wire.Frame) {
 
 	size := len(f.Payload())
 	if size == 0 {
-		s.logger.Debug("drop empty data packet", "sid", f.SID().String())
+		s.logDropped("empty_payload", "drop empty data packet")
 		f.Release()
 		return
 	}
 
 	if err := s.recv.append(f); err != nil {
-		sid := f.SID().String()
 		f.Release()
 		switch {
 		case errors.Is(err, errRecvClosed):
 			// 读侧已关闭：对端很快会收到 Close/CloseAck，丢弃即可
-			s.logger.Debug("drop data packet on closed stream", "sid", sid)
+			s.logDropped("stream_closed", "drop data packet on closed stream")
 		case errors.Is(err, ErrRecvBufferFull):
 			// 对端在窗口之外继续发送（或本地对端实现有 bug）。
 			// 静默丢包会造成两端窗口记账永久不一致，必须主动关闭并通知对端。
-			s.logger.Error("recv buffer overflow, closing stream",
-				"sid", sid, "buffered", s.recv.pending(), "limit", s.recv.limit)
-			s.failOnce.Do(func() { go s.failClose() })
+			// failOnce 同时保证每条流最多只有一条 stream_overflow 记录。
+			s.failOnce.Do(func() {
+				if s.logEnabled(slog.LevelError) {
+					s.logAt(slog.LevelError, EvStreamOverflow, "recv buffer overflow, closing stream",
+						"reason", "overflow",
+						"buffered", s.recv.pending(),
+						"limit", s.recv.limit,
+					)
+				}
+				go s.failClose()
+			})
 		}
 		return
 	}
@@ -55,12 +64,27 @@ func (s *Stream) HandleData(f *wire.Frame) {
 	atomic.AddInt64(&s.state.RecvDataSize, int64(size))
 }
 
+// logDropped emits a rate-limited Debug record for an inbound frame that was
+// discarded without failing the stream. The next emitted record in the window
+// reports how many same-stream drops were suppressed in the meantime.
+func (s *Stream) logDropped(reason, msg string) {
+	level := slog.LevelDebug
+	if !s.logEnabled(level) {
+		return
+	}
+	ok, suppressed := s.dropGate.Allow(time.Now(), logSuppressWindow)
+	if !ok {
+		return
+	}
+	attrs := []any{"reason", reason, "suppressed", suppressed}
+	s.logAt(level, EvStreamDroppedFrame, msg, attrs...)
+}
+
 // failClose 在检测到协议级异常时主动断开并向对端发送 Close，
 // 让两端都能感知失败，而不是一方静默丢弃数据、另一方继续写入。
+// The overflow event is emitted by HandleData (under failOnce); this helper
+// only performs the shutdown so a single incident produces a single record.
 func (s *Stream) failClose() {
-	if s.logger != nil {
-		s.logger.Warn("closing stream on protocol error", "reason", "overflow")
-	}
 	s.SetCloseReason("overflow")
 	_ = s.sender.SendClose()
 	_ = s.CloseWrite()

@@ -48,6 +48,10 @@ type PayloadReader interface {
 // ReadHeader/ReadPayload are deliberately two-phase: the secure link must
 // decrypt the header before it knows how many payload bytes to read.
 // Implementations must make the header slice valid until the next ReadHeader.
+//
+// A header-only frame must still be finished with ReadPayload(0) or
+// ReadPayloadInto(nil) before the next ReadHeader: message transports use that
+// call to release the cached message body.
 type Transport interface {
 	ReadHeader(dst []byte) error
 	ReadPayload(n int) ([]byte, error)

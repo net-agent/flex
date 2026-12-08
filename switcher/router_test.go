@@ -59,7 +59,7 @@ func TestRouterForwardNilConn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.router.forward(f)
+	s.router.forward(ctx, f)
 }
 
 func TestRouterForwardClosedContext(t *testing.T) {
@@ -77,7 +77,7 @@ func TestRouterForwardClosedContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.router.forward(f)
+	s.router.forward(ctx, f)
 }
 
 func TestRouterOpenStream(t *testing.T) {

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -79,14 +80,14 @@ func TestNodeServeRecoversReadPanic(t *testing.T) {
 	assert.True(t, h.contains("panic recovered in Node.Serve"))
 }
 
-func TestNodeCloseFallsBackToPacketConn(t *testing.T) {
+func TestNodeCloseClosesTransport(t *testing.T) {
 	c1, c2 := packet.Pipe()
 	defer c2.Close()
 
-	n := &Node{pconn: c1, done: make(chan struct{})}
+	n := New(c1)
 	require.NoError(t, n.Close())
 
-	// The peer read must fail immediately because the packet conn was closed.
+	// The peer read must fail immediately because the link closed the transport.
 	_, err := c2.ReadBuffer()
 	assert.Error(t, err)
 }
@@ -236,4 +237,31 @@ func TestNodeSendFrameBranches(t *testing.T) {
 		assert.Equal(t, int64(0), read)
 		assert.Equal(t, int64(len("copy-me")), written, "sent payload bytes should be counted")
 	})
+}
+
+func TestNodeServeClosesOnHeartbeatFailure(t *testing.T) {
+	c1, c2 := packet.Pipe()
+	defer c2.Close()
+
+	n, err := NewWithOptions(c1, 1000, 0xFFFF, 10*time.Millisecond)
+	require.NoError(t, err)
+	n.SetIP(1)
+	n.SetDomain("hb-fail")
+	n.heartbeat.SetChecker(func() error { return errors.New("heartbeat boom") })
+	t.Cleanup(func() { _ = n.Close() })
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- n.Serve() }()
+
+	select {
+	case <-n.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat failure did not close the node")
+	}
+
+	select {
+	case <-serveErr:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after the node was closed")
+	}
 }

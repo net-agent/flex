@@ -79,9 +79,22 @@ func newIPLimiter(rate float64, burst int) *ipLimiter {
 	}
 }
 
+const (
+	limitReasonOK        = ""
+	limitReasonRate      = "rate_limited"
+	limitReasonTableFull = "limiter_table_full"
+)
+
 func (l *ipLimiter) allow(ip string) bool {
+	ok, _ := l.allowReason(ip)
+	return ok
+}
+
+// allowReason is allow plus the rejection reason, so callers can distinguish a
+// client that exceeded its token bucket from the fail-closed bucket-table cap.
+func (l *ipLimiter) allowReason(ip string) (bool, string) {
 	if l == nil || l.rate <= 0 || ip == "" {
-		return true
+		return true, limitReasonOK
 	}
 
 	l.mu.Lock()
@@ -96,7 +109,7 @@ func (l *ipLimiter) allow(ip string) bool {
 	if !ok {
 		if len(l.buckets) >= ipLimiterMaxEntries {
 			// 表满：对未知 IP 采取 fail-closed，防止内存无界增长
-			return false
+			return false, limitReasonTableFull
 		}
 		b = &ipBucket{tokens: l.burst, lastSeen: now}
 		l.buckets[ip] = b
@@ -111,10 +124,10 @@ func (l *ipLimiter) allow(ip string) bool {
 	b.lastSeen = now
 
 	if b.tokens < 1 {
-		return false
+		return false, limitReasonRate
 	}
 	b.tokens--
-	return true
+	return true, limitReasonOK
 }
 
 func (l *ipLimiter) sweepLocked(now time.Time) {

@@ -286,9 +286,10 @@ func TestConcurrentReadWriteCloseDataIntegrity(t *testing.T) {
 
 func TestSetLogger(t *testing.T) {
 	s := New(nil, 0)
+	require.NotNil(t, s.logger)
 
 	// nil logger should not change
 	origLogger := s.logger
 	s.SetLogger(nil)
-	assert.Equal(t, origLogger, s.logger, "nil logger should be ignored")
+	assert.Same(t, origLogger, s.logger, "nil logger should be ignored")
 }

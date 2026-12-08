@@ -16,7 +16,6 @@ func TestNew(t *testing.T) {
 	n := New(nil)
 	assert.NotNil(t, n, "new node should return no nil object")
 	assert.False(t, n.dispatcher.running, "running state should false")
-	assert.Nil(t, n.pconn, "conn should be nil")
 }
 
 func TestSet(t *testing.T) {
@@ -62,13 +61,6 @@ func TestAttachStream(t *testing.T) {
 	ret1, err := n.streamHub.getStream(sid)
 	assert.Nil(t, err, "want nil err")
 	assert.Equal(t, ret1, ctx, "return value should be ctx")
-
-	ret2, err := n.streamHub.detachStream(sid)
-	assert.Nil(t, err, "want nil err")
-	assert.Equal(t, ret2, ctx, "return value should be ctx")
-
-	_, err = n.streamHub.getStream(sid)
-	assert.Equal(t, err, errStreamNotFound, "getAndDelete flag should work")
 }
 
 func TestKeepalive(t *testing.T) {
@@ -118,19 +110,4 @@ func TestCoverWriteBuffer(t *testing.T) {
 
 	// n.running是false，触发dispatchBuffer的错误
 	n.WriteBuffer(packet.NewBuffer())
-}
-
-// 覆盖route的default分支测试
-func TestCoverRoutePbufDefaultBranch(t *testing.T) {
-	n := New(nil)
-	n.dispatcher.start()
-	go n.dispatcher.processCmdChan()
-	go n.dispatcher.processDataChan()
-
-	n.dispatcher.dispatch(packet.NewBufferWithCmd(0))
-	n.dispatcher.dispatch(packet.NewBufferWithCmd(packet.CmdOpenStream))
-
-	// give goroutines time to process
-	<-time.After(time.Millisecond * 50)
-	n.dispatcher.stop()
 }

@@ -312,12 +312,16 @@ node := sess.GetNode()                 // 当前 *Node（可能为 nil），
 ```
 
 `sess.SetLogger` / `sess.SetTrace` 会在每次重连重建 Node 时自动注入，
-配置跨重连存活。
+配置跨重连存活。node 侧日志按 `scope=session/link/control/stream` 分层，
+stream 日志带 `link_id`/`sid` 关联；事件目录、字段与 Debug 开关见
+[node_logging_zh.md](node_logging_zh.md)；项目级日志模块与跨包字段约定见
+[logging_design_zh.md](logging_design_zh.md)。
 
 ### Switcher 观测
 
 ```go
-stats := srv.GetStats()     // active_connections、total_contexts、uptime_seconds
+stats := srv.GetStats()     // active_connections、total_contexts、uptime_seconds、
+                            // 以及 spoofed/route_miss/late_ack/send_failed/quota_denied 计数
 clients := srv.GetClients() // 在线节点：域名、IP、mac、接入时间，
                             // 每节点的流数量、收发字节、最近 RTT
 
@@ -325,8 +329,10 @@ srv.OnContextStart = func(ctx *switcher.Context) { /* 节点接入 */ }
 srv.OnContextStop  = func(ctx *switcher.Context, d time.Duration) { /* 节点断开 */ }
 ```
 
-日志粒度可通过 `switcher.LogConfig` 按模块（server/registry/router/context）
-分别配置，作为参数传给 `NewServer`。
+日志粒度可通过 `switcher.LogConfig` 按模块
+（server/registry/router/context/presence）分别配置，作为参数传给
+`NewServer`。运行期可用 `srv.SetLogLevel("router", slog.LevelDebug)` 临时调整；
+完整事件目录见 [logging_zh.md](logging_zh.md)。
 
 ### 示例：通过 HTTP 暴露状态
 

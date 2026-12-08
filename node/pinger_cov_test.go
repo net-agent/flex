@@ -6,13 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestPingerLegacyPingAdapter(t *testing.T) {
+func TestPingerPingFrame(t *testing.T) {
 	tests := []struct {
 		name     string
 		domain   string
@@ -27,13 +26,17 @@ func TestPingerLegacyPingAdapter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, frames := newTappedNode(t)
 
-			pbuf := packet.NewBufferWithCmd(packet.CmdPingDomain)
-			pbuf.SetSrc(2, 77)
-			pbuf.SetDist(packet.SwitcherIP, 0)
-			require.NoError(t, pbuf.SetPayload([]byte(tc.domain)))
-
-			n.pinger.handleCmdPingDomain(pbuf)
-			packet.PutBuffer(pbuf)
+			f, err := wire.NewControl(
+				wire.CmdPingDomain,
+				wire.Addr{IP: 2, Port: 77},
+				wire.SwitcherAddr,
+				[]byte(tc.domain),
+			)
+			require.NoError(t, err)
+			// Control-lane handlers do not consume the frame; the dispatcher
+			// releases it after the handler returns.
+			require.NoError(t, n.pinger.handlePingFrame(f))
+			f.Release()
 
 			ack := requireFrame(t, frames)
 			assert.Equal(t, wire.ClassControl, ack.class)
@@ -45,7 +48,7 @@ func TestPingerLegacyPingAdapter(t *testing.T) {
 	}
 }
 
-func TestPingerLegacyAckAdapter(t *testing.T) {
+func TestPingerAckFrame(t *testing.T) {
 	n := New(nil)
 	defer n.Close()
 
@@ -53,11 +56,10 @@ func TestPingerLegacyAckAdapter(t *testing.T) {
 		ch, err := n.pinger.pending.Register(5)
 		require.NoError(t, err)
 
-		pbuf := packet.NewBufferWithCmd(packet.AckPingDomain)
-		pbuf.SetDist(0, 5)
-		require.NoError(t, pbuf.SetPayload([]byte("nope")))
-		n.pinger.handleAckPingDomain(pbuf)
-		packet.PutBuffer(pbuf)
+		f, err := wire.NewControl(wire.AckPingDomain, wire.Addr{IP: 1}, wire.Addr{IP: 0, Port: 5}, []byte("nope"))
+		require.NoError(t, err)
+		require.NoError(t, n.pinger.handleAckFrame(f))
+		f.Release()
 
 		res := <-ch
 		assert.EqualError(t, res.Err, "nope")
@@ -67,22 +69,13 @@ func TestPingerLegacyAckAdapter(t *testing.T) {
 		ch, err := n.pinger.pending.Register(6)
 		require.NoError(t, err)
 
-		pbuf := packet.NewBufferWithCmd(packet.AckPingDomain)
-		pbuf.SetDist(0, 6)
-		n.pinger.handleAckPingDomain(pbuf)
-		packet.PutBuffer(pbuf)
+		f, err := wire.NewControl(wire.AckPingDomain, wire.Addr{IP: 1}, wire.Addr{IP: 0, Port: 6}, nil)
+		require.NoError(t, err)
+		require.NoError(t, n.pinger.handleAckFrame(f))
+		f.Release()
 
 		res := <-ch
 		assert.NoError(t, res.Err)
-	})
-
-	t.Run("unknown command is ignored by both adapters", func(t *testing.T) {
-		bad := packet.NewBufferWithCmd(0x7E)
-		n.pinger.handleCmdPingDomain(bad)
-		n.pinger.handleAckPingDomain(bad)
-		packet.PutBuffer(bad)
-
-		assert.Equal(t, 0, n.pinger.pending.Len())
 	})
 }
 

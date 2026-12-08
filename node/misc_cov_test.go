@@ -53,13 +53,6 @@ func TestDialerPendingRemovedWhileWaiting(t *testing.T) {
 	assert.Equal(t, int64(1), n.Inspect().Failures.DialTimeout)
 }
 
-func TestDialerLegacyAckAdapterRejectsUnknownCommand(t *testing.T) {
-	d := &Dialer{}
-	assert.NotPanics(t, func() {
-		d.handleAckOpenStream(packet.NewBufferWithCmd(0x7E))
-	})
-}
-
 func TestHeartbeatRunStopsOnClosedTicker(t *testing.T) {
 	n := New(nil)
 	defer n.Close()
@@ -123,13 +116,6 @@ func TestRatesSinceSkipsNilStreams(t *testing.T) {
 	assert.Empty(t, r.Streams, "nil and unmatched streams must be skipped")
 }
 
-func TestTracePortExhaustedNilNodeIsSafe(t *testing.T) {
-	var n *Node
-	assert.NotPanics(t, func() {
-		n.tracePortExhausted("shared", assert.AnError)
-	})
-}
-
 func TestListenHubOpenFrameWindowClamp(t *testing.T) {
 	n, frames := newTappedNode(t)
 	n.SetDetachRetention(0) // clean detached streams synchronously
@@ -156,13 +142,6 @@ func TestListenHubOpenFrameWindowClamp(t *testing.T) {
 	require.NoError(t, st.CloseRead())
 	require.NoError(t, st.CloseWrite())
 
-}
-
-func TestListenHubLegacyOpenAdapterRejectsUnknownCommand(t *testing.T) {
-	n, frames := newTappedNode(t)
-
-	n.listenHub.handleCmdOpenStream(packet.NewBufferWithCmd(0x7E))
-	requireNoFrame(t, frames)
 }
 
 func TestDefaultSchedulerConfig(t *testing.T) {

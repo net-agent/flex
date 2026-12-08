@@ -7,6 +7,7 @@ import (
 
 	domainpkg "github.com/net-agent/flex/v4/internal/domain"
 	"github.com/net-agent/flex/v4/internal/idpool"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/stretchr/testify/require"
 )
@@ -51,7 +52,7 @@ func TestSchedulerDefaultConfig(t *testing.T) {
 func TestLoggerWithGroup(t *testing.T) {
 	var buf bytes.Buffer
 	base := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	logger := newModuleLogger(base, slog.LevelInfo, "testmod")
+	logger := logging.NewModuleLogger(base, logging.NewLevelVar(slog.LevelInfo), "testmod")
 
 	logger.WithGroup("grp").Info("hello", "key", "value")
 

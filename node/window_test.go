@@ -29,8 +29,7 @@ func TestEffectiveWindowSize(t *testing.T) {
 func TestNegotiateWindow(t *testing.T) {
 	portm, _ := idpool.New(1, 10)
 	n := New(nil)
-	d := &Dialer{}
-	d.init(n, portm)
+	d := newDialer(n, portm)
 
 	assert.Equal(t, stream.DefaultWindowSize, d.negotiateWindow(0), "zero falls back to local effective window")
 	assert.Equal(t, stream.DefaultWindowSize, d.negotiateWindow(0xFFFFFFFF), "overflow value must be clamped")

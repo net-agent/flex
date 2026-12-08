@@ -5,13 +5,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/stretchr/testify/require"
 )
 
 func newBarePresenceCenter() *presenceCenter {
 	return &presenceCenter{
-		logger:   slog.Default(),
+		logger:   logging.From(slog.Default()),
 		state:    make(map[string]presenceEntry),
 		subs:     make(map[uint16]*presenceSub),
 		watchers: make(map[string]map[uint16]struct{}),
@@ -37,7 +38,7 @@ func TestPresenceCenterRunSweepsOnTicker(t *testing.T) {
 	pc := &presenceCenter{
 		events:     make(chan presenceMsg),
 		done:       make(chan struct{}),
-		logger:     slog.Default(),
+		logger:     logging.From(slog.Default()),
 		offlineTTL: time.Millisecond,
 		sweepEvery: time.Millisecond,
 		state: map[string]presenceEntry{

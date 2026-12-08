@@ -6,8 +6,14 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 )
+
+// pipeLogger carries the stream component for the legacy/test Pipe transport.
+// Pipe does not have a per-stream logger injection path, so it logs through a
+// package-level logger; the event names remain part of the stream contract.
+var pipeLogger = logging.From(slog.Default()).With("component", string(logging.ComponentStream))
 
 func Pipe() (*Stream, *Stream) {
 	pc1, pc2 := packet.Pipe()
@@ -70,7 +76,8 @@ func routeCmd(h Handler, ch chan *packet.Buffer) {
 			h.HandleCmdCloseStream(pbuf)
 			packet.PutBuffer(pbuf)
 		default:
-			slog.Warn("unexpected pbuf cmd", "header", pbuf.HeaderString())
+			pipeLogger.Event(slog.LevelWarn, string(EvStreamProtocolError), "unexpected pbuf cmd",
+				"header", logging.Field(pbuf.HeaderString()))
 			packet.PutBuffer(pbuf)
 		}
 	}
@@ -85,7 +92,8 @@ func routeAck(h Handler, ch chan *packet.Buffer) {
 			h.HandleAckCloseStream(pbuf)
 			packet.PutBuffer(pbuf)
 		default:
-			slog.Warn("unexpected pbuf ack", "header", pbuf.HeaderString())
+			pipeLogger.Event(slog.LevelWarn, string(EvStreamProtocolError), "unexpected pbuf ack",
+				"header", logging.Field(pbuf.HeaderString()))
 			packet.PutBuffer(pbuf)
 		}
 	}
@@ -101,7 +109,7 @@ func demuxPackets(cmdCh, ackCh chan *packet.Buffer, pc packet.Reader) {
 		pbuf, err := pc.ReadBuffer()
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				slog.Warn("demuxPackets read error", "error", err)
+				pipeLogger.Event(slog.LevelWarn, string(EvStreamProtocolError), "demuxPackets read error", "error", err)
 			}
 			return
 		}

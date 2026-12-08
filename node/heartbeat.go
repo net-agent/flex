@@ -1,8 +1,11 @@
 package node
 
 import (
+	"log/slog"
 	"sync/atomic"
 	"time"
+
+	"github.com/net-agent/flex/v4/internal/logging"
 )
 
 type Heartbeat struct {
@@ -13,10 +16,14 @@ type Heartbeat struct {
 	checker       func() error
 }
 
-func (h *Heartbeat) init(host *Node, interval time.Duration) {
-	h.host = host
+func newHeartbeat(host *Node, interval time.Duration, checker func() error) *Heartbeat {
+	h := &Heartbeat{
+		host:     host,
+		interval: interval,
+		checker:  checker,
+	}
 	h.lastWriteTime.Store(time.Now().UnixNano())
-	h.interval = interval
+	return h
 }
 
 // Touch 更新最后写入时间
@@ -46,7 +53,8 @@ func (h *Heartbeat) run(ticker *time.Ticker, done <-chan struct{}, closeFunc fun
 		}
 
 		if h.checker == nil {
-			h.host.logger.Warn("aliveChecker is nil")
+			h.host.logAt(slog.LevelError, logging.ScopeLink, moduleHeartbeat, evInvariantViolation, "aliveChecker is nil",
+				"reason", "checker_nil")
 			return
 		}
 
@@ -54,7 +62,11 @@ func (h *Heartbeat) run(ticker *time.Ticker, done <-chan struct{}, closeFunc fun
 		if err != nil {
 			atomic.AddInt64(&h.host.failures.HeartbeatFailed, 1)
 			h.host.trace.heartbeatFail(err)
-			h.host.logger.Warn("check alive failed", "error", err)
+			h.host.logAt(slog.LevelWarn, logging.ScopeLink, moduleHeartbeat, evHeartbeatFailed, "check alive failed",
+				"reason", "probe_failed",
+				"rtt_ms", h.host.GetLastRTT().Milliseconds(),
+				"interval_ms", h.interval.Milliseconds(),
+				"error", err)
 			closeFunc()
 			return
 		}

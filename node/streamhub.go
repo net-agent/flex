@@ -2,11 +2,12 @@ package node
 
 import (
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/net-agent/flex/v4/internal/idpool"
-	"github.com/net-agent/flex/v4/packet"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/stream"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -36,33 +37,115 @@ type StreamHub struct {
 
 	// detachRetention 仅在 Serve 前写入（init/SetDetachRetention），运行期只读
 	detachRetention time.Duration
+
+	// Sampled protocol-noise gates. They keep a peer that pushes frames for
+	// unknown SIDs from filling the client's log at packet rate.
+	missingDataGate logging.Gate
+	missingAckGate  logging.Gate
 }
 
-func (hub *StreamHub) init(host *Node, portm *idpool.Pool) {
-	hub.host = host
-	hub.portm = portm
-	hub.detachRetention = DefaultDetachRetention
+func newStreamHub(host *Node, portm *idpool.Pool) *StreamHub {
+	return &StreamHub{
+		host:            host,
+		portm:           portm,
+		detachRetention: DefaultDetachRetention,
+	}
 }
 
 func (hub *StreamHub) attachStream(s *stream.Stream, sid uint64) error {
+	return hub.attachStreamWithLabel(s, sid, "")
+}
+
+// attachStreamWithLabel is the production path: sidLabel is the human-readable
+// "src->dst" SID from the frame. Both the stream logger and stream lifecycle
+// records carry it, so a stream error can be joined to its link and to the
+// protocol frames that created it.
+func (hub *StreamHub) attachStreamWithLabel(s *stream.Stream, sid uint64, sidLabel string) error {
 	_, loaded := hub.streams.LoadOrStore(sid, s)
 	if loaded {
 		// 已经存在还未释放的stream
 		return ErrSidIsAttached
 	}
 
+	// The stream package has its own logger for receive/ACK paths; inject the
+	// node logger here so those records carry scope=stream and link identity
+	// instead of falling back to slog.Default(). The SID label is set on the
+	// stream so its internal records can add it without duplicating the base
+	// logger's sid attribute.
+	s.SetSID(sidLabel)
+	s.SetLogger(hub.host.streamLogger(s))
+
 	// 当 stream 双向都关闭时自动从 hub 中移除，并回收资源。
 	s.SetOnDetach(func() {
 		// 关闭事件在 detach 时刻立即触发：此时状态快照已完整（IsClosed/Closed/
 		// CloseReason/字节计数均为终值），无需等待滞留期；滞留期仅继续承担
 		// SID 寻址与晚到包消化职责，含晚到 ack 的终值由 recordClosedState 入历史。
-		hub.host.traceStreamClosed(s.GetState())
-		hub.scheduleStreamCleanup(sid, s)
+		st := s.GetState()
+		hub.host.traceStreamClosed(st)
+		hub.logStreamClosed(sidLabel, st)
+		hub.scheduleStreamCleanup(sid, sidLabel, s)
 	})
 
-	hub.host.traceStreamOpen(s.GetState())
+	st := s.GetState()
+	hub.host.traceStreamOpen(st)
+	hub.logStreamOpened(sidLabel, st)
 
 	return nil
+}
+
+func (hub *StreamHub) logStreamOpened(sidLabel string, st *stream.State) {
+	if st == nil {
+		return
+	}
+	attrs := streamStateLogAttrs(st)
+	if sidLabel != "" {
+		attrs = append([]any{"sid", logging.Field(sidLabel)}, attrs...)
+	}
+	hub.host.logAt(slog.LevelDebug, logging.ScopeStream, moduleStreamHub, evStreamOpened, "stream opened", attrs...)
+}
+
+func (hub *StreamHub) logStreamClosed(sidLabel string, st *stream.State) {
+	if st == nil {
+		return
+	}
+	attrs := streamStateLogAttrs(st)
+	if sidLabel != "" {
+		attrs = append([]any{"sid", logging.Field(sidLabel)}, attrs...)
+	}
+	duration := int64(0)
+	if !st.Created.IsZero() {
+		duration = time.Since(st.Created).Milliseconds()
+	}
+	attrs = append(attrs,
+		"reason", st.CloseReason,
+		"duration_ms", duration,
+		"bytes_read", st.BytesRead,
+		"bytes_written", st.BytesWritten,
+	)
+	hub.host.logAt(slog.LevelDebug, logging.ScopeStream, moduleStreamHub, evStreamClosed, "stream closed", attrs...)
+}
+
+// streamStateLogAttrs is shared by stream lifecycle records so both the open
+// and close paths expose the same local/remote identity.
+func streamStateLogAttrs(st *stream.State) []any {
+	attrs := []any{
+		"stream_index", st.Index,
+		"direction", directionLogName(st.Direction),
+		"local", logging.Field(st.Local()),
+		"remote", logging.Field(st.Remote()),
+	}
+	return attrs
+}
+
+func directionLogName(d stream.Direction) string {
+	switch d {
+	case stream.DirectionOutbound:
+		return "outbound"
+	case stream.DirectionInbound:
+		return "inbound"
+	default:
+		return "unknown"
+	}
 }
 
 func (hub *StreamHub) getStream(sid uint64) (*stream.Stream, error) {
@@ -77,29 +160,20 @@ func (hub *StreamHub) getStream(sid uint64) (*stream.Stream, error) {
 	return c, nil
 }
 
-func (hub *StreamHub) detachStream(sid uint64) (*stream.Stream, error) {
-	it, found := hub.streams.LoadAndDelete(sid)
-	if !found {
-		return nil, errStreamNotFound
-	}
-	c, ok := it.(*stream.Stream)
-	if !ok {
-		return nil, errInvalidStreamType
-	}
-	return c, nil
-}
-
-func (hub *StreamHub) scheduleStreamCleanup(sid uint64, s *stream.Stream) {
+func (hub *StreamHub) scheduleStreamCleanup(sid uint64, sidLabel string, s *stream.Stream) {
 	doCleanup := func() {
 		// Guard against SID reuse: only remove if this SID still points to the same stream.
 		if cur, ok := hub.streams.Load(sid); ok && cur == s {
 			hub.streams.Delete(sid)
 		}
-		if hub.portm != nil {
-			if port := s.GetBoundPort(); port > 0 {
-				if err := hub.portm.Release(port); err != nil && hub.host != nil {
-					hub.host.logger.Warn("release port failed", "port", port, "error", err)
+		if port := s.GetBoundPort(); port > 0 {
+			if err := hub.portm.Release(port); err != nil {
+				attrs := []any{"port", port, "reason", "port_release_failed", "error", err}
+				if sidLabel != "" {
+					attrs = append(attrs, "sid", logging.Field(sidLabel))
 				}
+				hub.host.logAt(slog.LevelError, logging.ScopeStream, moduleStreamHub, evInvariantViolation,
+					"release port failed", attrs...)
 			}
 		}
 		hub.recordClosedState(s.GetState())
@@ -200,9 +274,7 @@ func (hub *StreamHub) GetClosedStates(pos int64) ([]*stream.State, int64) {
 func (hub *StreamHub) handleData(f *wire.Frame) error {
 	c, err := hub.getStream(f.SID().Uint64())
 	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data: stream not found, possibly closed", "sid", f.SID().String())
-		}
+		hub.logMissingStream(&hub.missingDataGate, "push data: stream not found, possibly closed", "data", f.SID().String())
 		f.Release()
 		return nil
 	}
@@ -214,14 +286,30 @@ func (hub *StreamHub) handleData(f *wire.Frame) error {
 func (hub *StreamHub) handleAckData(f *wire.Frame) error {
 	c, err := hub.getStream(f.SID().Uint64())
 	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data ack: stream not found, possibly closed", "sid", f.SID().String())
-		}
+		hub.logMissingStream(&hub.missingAckGate, "push data ack: stream not found, possibly closed", "ack", f.SID().String())
 		f.Release()
 		return nil
 	}
 	c.HandleAck(f)
 	return nil
+}
+
+// logMissingStream emits a sampled Debug record. A missing SID is normal after
+// detach cleanup and can be driven by the peer at line rate, so it must not be
+// a Warn.
+func (hub *StreamHub) logMissingStream(gate *logging.Gate, msg, kind, sid string) {
+	if !hub.host.logEnabled(slog.LevelDebug) {
+		return
+	}
+	ok, suppressed := gate.Allow(time.Now(), time.Second)
+	if !ok {
+		return
+	}
+	hub.host.logAt(slog.LevelDebug, logging.ScopeStream, moduleStreamHub, evProtocolViolation, msg,
+		"reason", "stream_not_found",
+		"kind", kind,
+		"sid", logging.Field(sid),
+		"suppressed", suppressed)
 }
 
 // handleClose and handleCloseAck are the frame-native close paths.
@@ -230,13 +318,10 @@ func (hub *StreamHub) handleClose(f *wire.Frame) error {
 	if err != nil {
 		// The stream may have detached (both directions closed) just before the
 		// peer's Close arrives. Reply AckClose anyway, otherwise the peer waits
-		// for its full close-ack timeout. This mirrors the legacy
-		// handleCmdCloseStream path.
-		if hub.host != nil {
-			ack, ackErr := wire.NewEmpty(wire.AckCloseStream, f.Dst(), f.Src())
-			if ackErr == nil {
-				_ = hub.host.SendFrame(ack)
-			}
+		// for its full close-ack timeout.
+		ack, ackErr := wire.NewEmpty(wire.AckCloseStream, f.Dst(), f.Src())
+		if ackErr == nil {
+			_ = hub.host.SendFrame(ack)
 		}
 		f.Release()
 		return nil
@@ -253,55 +338,6 @@ func (hub *StreamHub) handleCloseAck(f *wire.Frame) error {
 	}
 	c.HandleCloseAck(f)
 	return nil
-}
-
-func (hub *StreamHub) handleCmdPushStreamData(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data: stream not found, possibly closed", "sid", pbuf.SIDStr())
-		}
-		packet.PutBuffer(pbuf)
-		return
-	}
-
-	c.HandleCmdPushStreamData(pbuf)
-}
-
-// 处理数据包已送达的消息
-func (hub *StreamHub) handleAckPushStreamData(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		if hub.host != nil {
-			hub.host.logger.Warn("push data ack: stream not found, possibly closed", "sid", pbuf.SIDStr())
-		}
-		return
-	}
-	c.HandleAckPushStreamData(pbuf)
-}
-
-func (hub *StreamHub) handleCmdCloseStream(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		// Stream already detached — still reply CloseAck so remote doesn't hang
-		if hub.host != nil {
-			ack := packet.NewBufferWithCmd(packet.AckCloseStream)
-			ack.SetSrc(pbuf.DistIP(), pbuf.DistPort())
-			ack.SetDist(pbuf.SrcIP(), pbuf.SrcPort())
-			_ = hub.host.WriteBuffer(ack)
-			packet.PutBuffer(ack)
-		}
-		return
-	}
-	c.HandleCmdCloseStream(pbuf)
-}
-
-func (hub *StreamHub) handleAckCloseStream(pbuf *packet.Buffer) {
-	c, err := hub.getStream(pbuf.SID())
-	if err != nil {
-		return
-	}
-	c.HandleAckCloseStream(pbuf)
 }
 
 // recordClosedState 在滞留期届满时将流状态写入 closedStates 环形历史。

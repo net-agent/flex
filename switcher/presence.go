@@ -1,12 +1,15 @@
 package switcher
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	domainpkg "github.com/net-agent/flex/v4/internal/domain"
+	"github.com/net-agent/flex/v4/internal/logging"
 	"github.com/net-agent/flex/v4/packet"
 	"github.com/net-agent/flex/v4/wire"
 )
@@ -60,7 +63,11 @@ type presenceCenter struct {
 	events    chan presenceMsg
 	done      chan struct{}
 	closeOnce sync.Once
-	logger    *slog.Logger
+	logger    *logging.Logger
+
+	// sampler rate-limits control-plane warnings (rejected subscriptions, a
+	// full event queue) without hiding the first event or the suppressed count.
+	sampler *logging.KeyedSampler
 
 	offlineTTL time.Duration // offline 条目在无订阅者时的保留时长
 	sweepEvery time.Duration // 淘汰清扫周期
@@ -76,15 +83,13 @@ type presenceCenter struct {
 }
 
 func newPresenceCenter(logger *slog.Logger) *presenceCenter {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	pc := &presenceCenter{
 		events:     make(chan presenceMsg, presenceEventQueueSize),
 		done:       make(chan struct{}),
-		logger:     logger,
+		logger:     logging.From(logger),
 		offlineTTL: time.Hour,
 		sweepEvery: time.Minute,
+		sampler:    logging.NewKeyedSampler(1.0/60.0, 1, 4096, 10*time.Minute),
 		state:      make(map[string]presenceEntry),
 		subs:       make(map[uint16]*presenceSub),
 		watchers:   make(map[string]map[uint16]struct{}),
@@ -101,6 +106,20 @@ func (pc *presenceCenter) stop() {
 // 队列满时仅表现为短暂阻塞，不会死锁。stop 之后直接丢弃。
 func (pc *presenceCenter) emit(msg presenceMsg) {
 	msg.seq = pc.seq.Add(1)
+	select {
+	case pc.events <- msg:
+		return
+	case <-pc.done:
+		return
+	default:
+	}
+	if pc.sampler != nil && pc.logger != nil {
+		if ok, suppressed := pc.sampler.Allow("queue", time.Now()); ok {
+			pc.logger.Event(slog.LevelWarn, string(EvPresenceQueueFull), "presence event queue full",
+				"queue_depth", len(pc.events),
+				"suppressed", suppressed)
+		}
+	}
 	select {
 	case pc.events <- msg:
 	case <-pc.done:
@@ -126,6 +145,7 @@ func (pc *presenceCenter) handleSubscribe(ctx *Context, req packet.SubscribeRequ
 	for _, d := range req.Domains {
 		nd, err := domainpkg.Normalize(d)
 		if err != nil {
+			pc.logSubscribeRejected(ctx, "invalid_domain", "domain", logging.Field(d))
 			pc.replySubscribeACK(ctx, ackPort, packet.SubscribeACK{OK: false, Error: err.Error()})
 			return
 		}
@@ -243,8 +263,8 @@ func (pc *presenceCenter) fanout(msg presenceMsg, version uint64, online bool) {
 			continue
 		}
 		if err := sub.ctx.SendFrame(f); err != nil {
-			pc.logger.Warn("presence notify failed, drop subscriber",
-				"domain", msg.domain, "subscriber_ip", subIP, "error", err)
+			pc.logger.Event(slog.LevelWarn, string(EvPresenceNotifyDropped), "presence notify failed, drop subscriber",
+				"ctx_id", sub.ctx.id, "domain", msg.domain, "subscriber_ip", subIP, "error", err)
 			dead = append(dead, subIP)
 		}
 	}
@@ -278,19 +298,18 @@ func (pc *presenceCenter) handleSubscribeMsg(msg presenceMsg) {
 				if !existed {
 					delete(pc.subs, msg.subCtx.IP)
 				}
+				pc.logSubscribeRejected(msg.subCtx, "quota",
+					"active", len(sub.domains), "add", add, "limit", max)
 				pc.replySubscribeACK(msg.subCtx, msg.ackPort,
 					packet.SubscribeACK{OK: false, Error: "subscription quota exceeded"})
 				return
 			}
 		}
+
+		// Build the snapshot before mutating any subscription state. If the ACK
+		// cannot fit in one frame, reject the whole request: otherwise the
+		// client would wait forever for an ACK that can never be sent.
 		for _, d := range msg.domains {
-			sub.domains[d] = struct{}{}
-			set, ok := pc.watchers[d]
-			if !ok {
-				set = make(map[uint16]struct{})
-				pc.watchers[d] = set
-			}
-			set[msg.subCtx.IP] = struct{}{}
 			st := packet.PresenceState{Domain: d}
 			if entry, ok := pc.state[d]; ok {
 				st.Online = entry.online
@@ -299,6 +318,26 @@ func (pc *presenceCenter) handleSubscribeMsg(msg presenceMsg) {
 				st.Version = entry.version
 			}
 			ack.States = append(ack.States, st)
+		}
+		if size := ack.EncodedSize(); size > wire.MaxPayloadSize {
+			if !existed {
+				delete(pc.subs, msg.subCtx.IP)
+			}
+			pc.logSubscribeRejected(msg.subCtx, "snapshot_too_large",
+				"state_count", len(ack.States), "payload_size", size, "max_payload", wire.MaxPayloadSize)
+			pc.replySubscribeACK(msg.subCtx, msg.ackPort,
+				packet.SubscribeACK{OK: false, Error: "snapshot too large"})
+			return
+		}
+
+		for _, d := range msg.domains {
+			sub.domains[d] = struct{}{}
+			set, ok := pc.watchers[d]
+			if !ok {
+				set = make(map[uint16]struct{})
+				pc.watchers[d] = set
+			}
+			set[msg.subCtx.IP] = struct{}{}
 		}
 	case packet.SubscribeRemove:
 		for _, d := range msg.domains {
@@ -314,8 +353,61 @@ func (pc *presenceCenter) handleSubscribeMsg(msg presenceMsg) {
 	default:
 		ack.OK = false
 		ack.Error = "unknown subscribe op"
+		pc.logSubscribeRejected(msg.subCtx, "unknown_op")
 	}
+	pc.logSubscribeChanged(msg)
 	pc.replySubscribeACK(msg.subCtx, msg.ackPort, ack)
+}
+
+func (pc *presenceCenter) logSubscribeRejected(ctx *Context, reason string, attrs ...any) {
+	if ctx == nil || pc.logger == nil || pc.sampler == nil {
+		return
+	}
+	key := fmt.Sprintf("sub:%d:%s", ctx.id, reason)
+	ok, suppressed := pc.sampler.Allow(key, time.Now())
+	if !ok {
+		return
+	}
+	base := []any{
+		"reason", reason,
+		"ctx_id", ctx.id,
+		"suppressed", suppressed,
+	}
+	pc.logger.Event(slog.LevelWarn, string(EvSubscribeRejected), "subscribe rejected", append(base, attrs...)...)
+}
+
+func (pc *presenceCenter) logSubscribeChanged(msg presenceMsg) {
+	if msg.subCtx == nil || pc.logger == nil {
+		return
+	}
+	if !pc.logger.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	ok, suppressed := msg.subCtx.subscribeGate.Allow(time.Now(), time.Second)
+	if !ok {
+		return
+	}
+	total := 0
+	if sub := pc.subs[msg.subCtx.IP]; sub != nil {
+		total = len(sub.domains)
+	}
+	pc.logger.Event(slog.LevelDebug, string(EvSubscribeChanged), "subscribe changed",
+		"ctx_id", msg.subCtx.id,
+		"op", subscribeOpName(msg.op),
+		"domain_count", len(msg.domains),
+		"total", total,
+		"suppressed", suppressed)
+}
+
+func subscribeOpName(op byte) string {
+	switch op {
+	case packet.SubscribeAdd:
+		return "add"
+	case packet.SubscribeRemove:
+		return "remove"
+	default:
+		return "unknown"
+	}
 }
 
 func (pc *presenceCenter) replySubscribeACK(ctx *Context, ackPort uint16, ack packet.SubscribeACK) {
@@ -326,10 +418,10 @@ func (pc *presenceCenter) replySubscribeACK(ctx *Context, ackPort uint16, ack pa
 		ack.Encode(),
 	)
 	if err != nil {
-		pc.logger.Warn("presence subscribe ack encode failed", "ctx_id", ctx.id, "error", err)
+		pc.logger.Event(slog.LevelError, string(EvInvariant), "presence subscribe ack encode failed",
+			"ctx_id", ctx.id, "error", err)
 		return
 	}
-	if err := ctx.SendFrame(f); err != nil {
-		pc.logger.Warn("presence subscribe ack failed", "ctx_id", ctx.id, "error", err)
-	}
+	// Failed writes are reported by Context.SendFrame (event=send_failed).
+	_ = ctx.SendFrame(f)
 }

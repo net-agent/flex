@@ -150,6 +150,8 @@ ln, err := sess.Listen(80)
 
 For detailed usage, configuration, and API reference, please see the **[Developer Manual](docs/manual.md)**.
 
+- **[Architecture (v4)](docs/architecture_zh.md)** — layering, wire/link, and the Node/Session boundaries (Chinese).
+- **[Node review map (Chinese)](docs/node_review_map_zh.md)** — internal layout, lock domains, invariants and a change-impact guide for contributors.
 - **[FairConn scheduling visualizer](docs/fairconn_visualizer.html)** — a self-contained interactive page: write-path architecture, live scheduling simulation, and a side-by-side comparison of the C/A/B policies.
 
 ## Inspection APIs

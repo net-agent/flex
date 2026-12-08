@@ -1,6 +1,10 @@
 package switcher
 
-import "github.com/net-agent/flex/v4/internal/sched"
+import (
+	"log/slog"
+
+	"github.com/net-agent/flex/v4/internal/sched"
+)
 
 // SchedulerPolicy selects how the link fair writer bounds each per-stream visit.
 type SchedulerPolicy int
@@ -63,6 +67,11 @@ func (s *Server) SetSchedulerConfig(cfg SchedulerConfig) {
 	if s.acceptor != nil {
 		s.acceptor.SetSchedulerConfig(internal)
 	}
+	s.logger.Event(slog.LevelInfo, string(EvConfigChanged), "scheduler updated",
+		"policy", internal.Policy.String(),
+		"quantum_bytes", internal.QuantumBytes,
+		"quantum_packets", internal.QuantumPackets,
+		"min_charge_bytes", internal.MinChargeBytes)
 }
 
 func (s *Server) schedulerConfig() sched.SchedulerConfig {

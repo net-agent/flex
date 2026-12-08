@@ -1,6 +1,7 @@
 package link
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -10,6 +11,13 @@ import (
 	"github.com/net-agent/flex/v4/internal/sched"
 	"github.com/net-agent/flex/v4/wire"
 )
+
+// ErrWriteFailed marks a read error that was caused by a fatal write failure
+// on the same link. Callers can use errors.Is to distinguish "peer closed /
+// connection reset" from "our writer failed", which is otherwise invisible:
+// the writer only closes the transport, and the read loop observes a generic
+// "use of closed network connection".
+var ErrWriteFailed = errors.New("link: write failed")
 
 // Link is one established flex connection. It owns the transport, the write
 // scheduler and (once the handshake lands) the secure record layer. Callers
@@ -27,6 +35,12 @@ type Link struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	// writeErr is the first fatal error reported by the fair writer. It is
+	// reported alongside the read error so callers can see the real cause of
+	// a connection teardown.
+	writeErrMu sync.Mutex
+	writeErr   error
 
 	// tap, when set, observes plaintext frames at the link boundary. It is
 	// used by tests/observability and is nil in production.
@@ -100,9 +114,11 @@ func newLink(t Transport, cfg Config, sec *secureState) *Link {
 	l := &Link{t: t, sec: sec, legacy: cfg.LegacyWire && sec == nil}
 	l.payloadFree = make(chan []byte, 256)
 	l.releasePayload = l.putPayload
-	l.w = newFairWriter(l.writeFrames, cfg.Scheduler, func(error) {
-		// A write failure is fatal for the connection. Close the transport so
-		// the read loop unblocks; the caller observes the error on ReadFrame.
+	l.w = newFairWriter(l.writeFrames, cfg.Scheduler, func(err error) {
+		// A write failure is fatal for the connection. Record the cause before
+		// closing the transport so the read loop can report it, then close the
+		// transport so the read loop unblocks.
+		l.setWriteErr(err)
 		_ = t.Close()
 	})
 	return l
@@ -117,6 +133,14 @@ func (l *Link) SchedulerConfig() sched.SchedulerConfig { return l.w.cfg }
 // ReadFrame reads one frame. The returned frame is owned by the caller and must
 // be released.
 func (l *Link) ReadFrame() (*wire.Frame, error) {
+	f, err := l.readFrame()
+	if err != nil {
+		return nil, l.wrapReadErr(err)
+	}
+	return f, nil
+}
+
+func (l *Link) readFrame() (*wire.Frame, error) {
 	if l.sec != nil {
 		return l.readSecureFrame()
 	}
@@ -148,15 +172,62 @@ func (l *Link) ReadFrame() (*wire.Frame, error) {
 	return f, nil
 }
 
+// setWriteErr records the first fatal writer error.
+func (l *Link) setWriteErr(err error) {
+	if err == nil {
+		return
+	}
+	l.writeErrMu.Lock()
+	if l.writeErr == nil {
+		l.writeErr = err
+	}
+	l.writeErrMu.Unlock()
+}
+
+// WriteErr returns the fatal write error that tore the link down, if any.
+func (l *Link) WriteErr() error {
+	l.writeErrMu.Lock()
+	defer l.writeErrMu.Unlock()
+	return l.writeErr
+}
+
+// wrapReadErr annotates a read error with the writer failure that caused the
+// transport to be closed. Without this, a write failure and a peer disconnect
+// are indistinguishable at the read boundary.
+func (l *Link) wrapReadErr(err error) error {
+	if err == nil || errors.Is(err, ErrWriteFailed) {
+		return err
+	}
+	werr := l.WriteErr()
+	if werr == nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w (cause: %v)", ErrWriteFailed, err, werr)
+}
+
+// payloadReader is the optional zero-copy read extension for transports.
+// Transports that do not implement it are served by ReadPayload below.
+type payloadReader interface {
+	ReadPayloadInto([]byte) error
+}
+
 // readPayload reads exactly n bytes, preferring the caller-buffer extension to
 // avoid a per-packet allocation. The returned buffer is owned by the link pool
 // and must be released with putPayload (the frame release callback does it).
 func (l *Link) readPayload(n int) ([]byte, error) {
 	if n <= 0 {
-		return nil, nil
+		// A header-only frame still has to be drained: the message transports
+		// cache the (empty) body until ReadPayload(0)/ReadPayloadInto(nil),
+		// and the next ReadHeader fails with ErrFrameNotConsumed otherwise.
+		// AckPushStreamData and CloseStream are common header-only frames.
+		if pr, ok := l.t.(payloadReader); ok {
+			return nil, pr.ReadPayloadInto(nil)
+		}
+		_, err := l.t.ReadPayload(0)
+		return nil, err
 	}
 	b := l.getPayload(n)
-	if pr, ok := l.t.(interface{ ReadPayloadInto([]byte) error }); ok {
+	if pr, ok := l.t.(payloadReader); ok {
 		if err := pr.ReadPayloadInto(b); err != nil {
 			l.putPayload(b)
 			return nil, err
