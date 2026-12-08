@@ -33,7 +33,9 @@ stale_patterns=(
 
 while IFS= read -r doc; do
   for pattern in "${stale_patterns[@]}"; do
-    if grep -Fq -- "$pattern" "$doc"; then
+    # -w keeps a pattern such as "handleAckOpenStream" from matching the
+    # current "handleAckOpenStreamFrame" identifier.
+    if grep -Fqw -- "$pattern" "$doc"; then
       echo "ERROR: $doc references stale API/const: $pattern" >&2
       fail=1
     fi
