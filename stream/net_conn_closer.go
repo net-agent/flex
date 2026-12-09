@@ -95,8 +95,6 @@ func (s *Stream) CloseWrite() error {
 	// 本地主动关闭默认记为 "local"；若已被预设（remote/node/manual）则保持首次赋值
 	s.SetCloseReason("local")
 
-	// Best effort: also interrupt an in-flight blocking send.
-	s.sender.InterruptWrite()
 	s.markWriteClosed()
 
 	return nil

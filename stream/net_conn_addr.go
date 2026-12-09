@@ -19,12 +19,6 @@ func (s *Stream) setRemote(ip, port uint16) {
 	s.stateMu.Unlock()
 	s.sender.SetDst(ip, port)
 }
-func (s *Stream) setNetwork(name string) {
-	s.stateMu.Lock()
-	s.state.LocalAddr.SetNetwork(name)
-	s.state.RemoteAddr.SetNetwork(name)
-	s.stateMu.Unlock()
-}
 
 // GetWindowAvailable 返回当前剩余的发送窗口（字节），用于观测与测试。
 func (s *Stream) GetWindowAvailable() int32 {

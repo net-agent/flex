@@ -104,7 +104,7 @@ func TestSessionLifecycleLoggingAndCleanClose(t *testing.T) {
 	done := make(chan error, 1)
 	s.conn.enable()
 	go func() { done <- s.Serve() }()
-	require.NoError(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	l, err := s.Listen(8080)
 	require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestSessionOfflineLogging(t *testing.T) {
 	done := make(chan error, 1)
 	s.conn.enable()
 	go func() { done <- s.Serve() }()
-	require.NoError(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	_, err := s.Listen(80)
 	require.NoError(t, err)
@@ -319,7 +319,7 @@ func TestSessionReconnectLogging(t *testing.T) {
 	done := make(chan error, 1)
 	s.conn.enable()
 	go func() { done <- s.Serve() }()
-	require.NoError(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	_, err := s.Listen(80)
 	require.NoError(t, err)

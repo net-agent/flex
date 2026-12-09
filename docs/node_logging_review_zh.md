@@ -364,7 +364,7 @@ sess.SetLogger(logger)
 
 ### 9.1 正常关闭被记录为“断线重连”（P0）
 
-**实测**：用测试 connector 建立真实 Session，`WaitReady` 后调用 `Session.Close()`，等待 `Serve` 返回，连续 5 次结果一致：
+**实测**：用测试 connector 建立真实 Session，等到 online 后调用 `Session.Close()`，等待 `Serve` 返回，连续 5 次结果一致：
 
 ```text
 state after close: connecting
@@ -391,7 +391,7 @@ reconnects: 1
 
 **修复建议**：
 
-- `serveNode` 在 `node.Serve()` 返回后先判断 `m.stopped()`：若已停止，清理 node/ready 后直接返回，不增加计数、不迁移状态、不打重连日志；
+- `serveNode` 在 `node.Serve()` 返回后先判断 `m.stopped()`：若已停止，清理 node 后直接返回，不增加计数、不迁移状态、不打重连日志；
 - `close()` 的终态设置与 `serveNode` 的清理用同一临界区/顺序保证，避免 Closed 被覆盖；可将“是否已停止”作为 `setState` 的前置条件；
 - 增加“关闭原因”字段：`session_closed`/`server_shutdown`/`network_error`/`heartbeat_failed`/`read_timeout`，按原因选择 Info/Warn；
 - 补测试：`TestSessionCloseWhileOnline` 断言最终 `SessionClosed`、`GetReconnectCount()==0`、日志中没有 `reconnecting`；现有 `TestSessionCloseWithActiveNode` 只断言 `GetNode()==nil`，没覆盖这些。

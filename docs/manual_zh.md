@@ -147,7 +147,7 @@ srv.SetSchedulerConfig(switcher.SchedulerConfig{
 })
 ```
 
-`SetSchedulerConfig` 必须在 `Serve` 之前调用；已建立的连接保留创建时的策略。`SetEnableFairConn(false)` 仅为兼容保留，现已无效——公平调度由 `link` 始终启用。Open/ACK/Ping/CloseAck、Presence 等控制包走高优先级控制通道，不计入数据预算。
+`SetSchedulerConfig` 必须在 `Serve` 之前调用；已建立的连接保留创建时的策略。公平调度由 `link` 始终启用。Open/ACK/Ping/CloseAck、Presence 等控制包走高优先级控制通道，不计入数据预算。
 
 ---
 
@@ -276,7 +276,7 @@ err = n.Unwatch(3*time.Second, "agent-1")
 
 `Session` 采用懒连接：首次调用 `Listen`/`Dial`/`Watch`/`PingDomain` 才触发 `Serve` 开始连接。冷启动阶段（首次连接尚未建立），`Dial`/`Watch`/`PingDomain` 会阻塞等待首次连接完成再执行，而不是立即报错；等待的最长时间由 `SetConnectTimeout` 控制（默认 15s，设为 0 表示不等待），超时返回 `ErrSessionConnectTimeout`。
 
-一旦成功连接过，语义转为 fail-fast：重连期间调用 `Dial`/`Watch`/`PingDomain` 会立即返回 `ErrSessionDisconnected`，需要等待重连完成时可配合 `WaitReady` 或状态回调自行组合。
+一旦成功连接过，语义转为 fail-fast：重连期间调用 `Dial`/`Watch`/`PingDomain` 会立即返回 `ErrSessionDisconnected`，需要等待重连完成时可配合状态回调（`OnStateChange`）或 `GetState` 自行组合，并按退避节奏重试而不是紧密循环。
 
 ### Session：状态订阅（跨重连）
 
@@ -306,9 +306,8 @@ sess.OnStateChange(func(old, new node.SessionState) { // 仅应在 Serve 之前�
     log.Printf("session %v -> %v", old, new)
 })
 
-err := sess.WaitReady(5 * time.Second) // 阻塞直到 online
-node := sess.GetNode()                 // 当前 *Node（可能为 nil），
-                                       // Node 的全部观测 API 对它适用
+node := sess.GetNode() // 当前 *Node（可能为 nil），
+                       // Node 的全部观测 API 对它适用
 ```
 
 `sess.SetLogger` / `sess.SetTrace` 会在每次重连重建 Node 时自动注入，

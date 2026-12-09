@@ -66,8 +66,8 @@ type fairnessTestProfile struct {
 	MinWindowJain    float64
 	MaxRunLength     int
 
-	WaitReadyTimeout time.Duration
-	DrainTimeout     time.Duration
+	OnlineTimeout time.Duration
+	DrainTimeout  time.Duration
 
 	ExportReport      bool
 	ReportPath        string
@@ -82,7 +82,7 @@ func defaultFairnessTestProfile() fairnessTestProfile {
 		PayloadSize:      1024,
 		MinWindowJain:    0.93,
 		MaxRunLength:     24,
-		WaitReadyTimeout: 5 * time.Second,
+		OnlineTimeout:    5 * time.Second,
 		DrainTimeout:     15 * time.Second,
 
 		ExportReport:      envBool("FLEX_FAIRNESS_REPORT", false),
@@ -421,8 +421,8 @@ func TestIntegration_SchedulingFairness(t *testing.T) {
 
 	drain := startDrainCollector(recvLn, cfg.StreamCount)
 
-	require.NoError(t, sender.WaitReady(cfg.WaitReadyTimeout))
-	require.NoError(t, receiver.WaitReady(cfg.WaitReadyTimeout))
+	waitSessionOnline(t, sender, cfg.OnlineTimeout)
+	waitSessionOnline(t, receiver, cfg.OnlineTimeout)
 
 	streams := make([]net.Conn, 0, cfg.StreamCount)
 	for i := 0; i < cfg.StreamCount; i++ {

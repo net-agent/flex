@@ -2,7 +2,6 @@ package switcher
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -222,40 +221,4 @@ func (r *contextRegistry) appendRecord(ctx *Context) {
 	}
 
 	r.records = append(r.records, ctx)
-}
-
-func (r *contextRegistry) formatRecords() [][]string {
-	now := time.Now()
-	titles := []string{
-		"id", "domain", "mac", "vip",
-		"state", "workTime",
-		"attachTime", "detachTime"}
-
-	ret := [][]string{titles}
-
-	r.recordsMu.Lock()
-	defer r.recordsMu.Unlock()
-
-	for _, ctx := range r.records {
-		state := "working"
-		workTime := now.Sub(ctx.AttachTime)
-
-		if !ctx.isAttached() && ctx.DetachTime.After(ctx.AttachTime) {
-			state = "done"
-			workTime = ctx.DetachTime.Sub(ctx.AttachTime)
-		}
-		vals := []string{
-			fmt.Sprint(ctx.id),
-			ctx.Domain,
-			ctx.Mac,
-			fmt.Sprint(ctx.IP),
-			state,
-			fmt.Sprint(workTime),
-			fmt.Sprint(ctx.AttachTime),
-			fmt.Sprint(ctx.DetachTime),
-		}
-		ret = append(ret, vals)
-	}
-
-	return ret
 }

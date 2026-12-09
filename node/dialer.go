@@ -18,12 +18,10 @@ import (
 )
 
 var (
-	errInvalidIPNumber       = errors.New("invalid ip number")
-	errInvalidPortNumber     = errors.New("invalid port number")
-	ErrLocalPortUsed         = errors.New("local port used")
-	ErrWaitResponseTimeout   = errors.New("wait dial response timeout")
-	ErrWriteDialPbufFailed   = errors.New("write dial buffer failed")
-	ErrUnexpectedNilResponse = errors.New("unexpected nil response")
+	errInvalidIPNumber     = errors.New("invalid ip number")
+	errInvalidPortNumber   = errors.New("invalid port number")
+	ErrWaitResponseTimeout = errors.New("wait dial response timeout")
+	ErrWriteDialPbufFailed = errors.New("write dial buffer failed")
 )
 
 type Dialer struct {

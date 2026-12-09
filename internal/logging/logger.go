@@ -74,18 +74,6 @@ func (l *Logger) Event(level slog.Level, event, msg string, attrs ...any) {
 	l.Logger.Log(ctx, level, msg, attrs...)
 }
 
-// EventContext is Event with a caller-supplied context.
-func (l *Logger) EventContext(ctx context.Context, level slog.Level, event, msg string, attrs ...any) {
-	if l == nil || l.Logger == nil {
-		return
-	}
-	if !l.Logger.Enabled(ctx, level) {
-		return
-	}
-	attrs = append(attrs, "event", event)
-	l.Logger.Log(ctx, level, msg, attrs...)
-}
-
 // levelHandler applies a runtime-adjustable minimum level on top of an existing
 // handler. The underlying handler still applies its own level, so raising a
 // module above the base handler's floor works, while lowering it below the

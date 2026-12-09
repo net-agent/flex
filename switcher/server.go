@@ -71,11 +71,6 @@ type Server struct {
 	rejectSampler *logging.KeyedSampler
 }
 
-type ServerError struct {
-	Message  string // 错误描述信息
-	RawError string // 产生的原始错误
-}
-
 // StatsResponse 汇总 Switcher 的运行时统计
 type StatsResponse struct {
 	ActiveConnections int   `json:"active_connections"`
@@ -227,12 +222,6 @@ func (s *Server) releaseConnSlot() {
 	default:
 	}
 }
-
-// SetEnableFairConn is retained for API compatibility. Every link now uses the
-// fair writer; this method has no effect.
-//
-// Deprecated: fair scheduling is always enabled by link.Link.
-func (s *Server) SetEnableFairConn(enable bool) {}
 
 func (s *Server) GetStats() *StatsResponse {
 	ctxs := s.registry.activeContexts()

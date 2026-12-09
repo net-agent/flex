@@ -214,6 +214,12 @@ The Switcher rejects connections, streams and presence subscriptions beyond
 `switcher.Limits` (configurable via `SetLimits`), rate-limits handshakes per IP,
 and drops packets whose source address differs from the authenticated node.
 
+## Versioning & API Surface
+
+Release numbering and the compatibility contract are defined in
+[docs/versioning_zh.md](docs/versioning_zh.md); the supported Go API surface and
+its v5 convergence plan live in [docs/api_surface_zh.md](docs/api_surface_zh.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	// handshakeVersion is the v4 protocol version. It is independent of the
-	// packet.VERSION used by the old admit handshake.
+	// handshakeVersion is the v4 protocol version. The legacy admit handshake
+	// used its own packet-level version constant.
 	handshakeVersion byte = 4
 
 	bootSalt      = "flex-boot-v4"

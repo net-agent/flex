@@ -172,8 +172,8 @@ func runIntegrationTest(t *testing.T, p testProfile) {
 	require.NoError(t, err)
 	go serveProtoService(ln2)
 
-	require.NoError(t, sess1.WaitReady(5*time.Second))
-	require.NoError(t, sess2.WaitReady(5*time.Second))
+	waitSessionOnline(t, sess1, 5*time.Second)
+	waitSessionOnline(t, sess2, 5*time.Second)
 
 	var wg sync.WaitGroup
 	wg.Add(p.connPerDomain * 2)
@@ -234,8 +234,8 @@ func runIntegrationChurnTest(t *testing.T, p churnProfile) {
 	require.NoError(t, err)
 	go serveProtoService(ln2)
 
-	require.NoError(t, sess1.WaitReady(5*time.Second))
-	require.NoError(t, sess2.WaitReady(5*time.Second))
+	waitSessionOnline(t, sess1, 5*time.Second)
+	waitSessionOnline(t, sess2, 5*time.Second)
 
 	var okOps atomic.Int64
 	var stopOnce sync.Once
@@ -708,6 +708,19 @@ func tcpConnector(addr string) node.ConnectFunc {
 		}
 		return packet.NewWithConn(conn), nil
 	}
+}
+
+// waitSessionOnline 等待 Session 完成首次连接（替代已删除的 WaitReady）。
+func waitSessionOnline(t *testing.T, sess *node.Session, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if sess.GetState() == node.SessionOnline && sess.GetNode() != nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("session did not become online: state=%v lastErr=%q", sess.GetState(), sess.GetLastErr())
 }
 
 func randInt(minVal, maxVal int) int {

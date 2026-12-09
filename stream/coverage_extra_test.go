@@ -120,8 +120,6 @@ func TestSenderEndpointOperations(t *testing.T) {
 	assert.Equal(t, wire.Cmd(wire.AckCloseStream), ep.frames[3].Cmd())
 	assert.Equal(t, int32(4), counter)
 
-	sn.InterruptWrite() // intentionally a no-op
-	assert.False(t, sn.CanInterruptWrite())
 	for _, f := range ep.frames {
 		f.Release()
 	}

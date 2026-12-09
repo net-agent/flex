@@ -68,7 +68,7 @@ link.Link（一条物理连接：握手/加密/公平写）
 | 单元 | 文件 | 拥有 | 锁 | goroutine |
 |---|---|---|---|---|
 | `Session` | `session.go` | 仅两个指针：`conn`、`pres`；公开 API 门面与装配 | 无自有锁 | 无 |
-| `connManager` | `session_conn.go` | 退避循环、当前 `node`、`ready`/`firstReady`、`trigger`/`done`、state/lastErr/reconnects、epoch、link 配置、`listenerSet` | `schedMu`、`mu` | `serve` 循环、每次重连的 `onOnline` |
+| `connManager` | `session_conn.go` | 退避循环、当前 `node`、`firstReady`、`trigger`/`done`、state/lastErr/reconnects、epoch、link 配置、`listenerSet` | `schedMu`、`mu` | `serve` 循环、每次重连的 `onOnline` |
 | `connAttempt` | `session_attempt.go` | 一次连接尝试的临时资源：`conn`/`lnk`/`ip`/`node`，以及连接→握手→建 Node 的阶段 | 无自有锁（serve goroutine 独占） | 每次握手的看护协程 |
 | `listenerSet` | `session_listener.go` | `map[port]*SessionListener`、`bridge` | **无自有锁**：方法约定在 `connManager.mu` 下调用 | 每个 listener × 每个 Node 一个 `bridge` |
 | `presenceState` | `session_presence.go` | `watched`、`handler`、`view`、`viewEpoch`、`resyncing` | `mu` | gap 时 `resync`（按域名去重） |
@@ -87,7 +87,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | `StreamHub.closedMut` | `closedStates` 环形区 + `closedSeq` | `GetClosedStates` 只读快照 |
 | `Watcher.hmut` | presence handler | 可运行期替换 |
 | `PresenceView.mu` | 本地 presence 状态 | 版本单调/权威重置都可能在锁外先判断 |
-| `connManager.mu` | `node`、`ready`、`firstReady`、`listeners` | **锁域：`conn.mu` 覆盖 listenerSet**（后者不自带锁）；持锁期间不做网络 IO（`node.Listen` 是本地操作） |
+| `connManager.mu` | `node`、`firstReady`、`listeners` | **锁域：`conn.mu` 覆盖 listenerSet**（后者不自带锁）；持锁期间不做网络 IO（`node.Listen` 是本地操作） |
 | `presenceState.mu` | `watched`、`handler`、`viewEpoch`、`logger` | 与 `conn.mu` **不嵌套**：先取节点、释放锁，再发 Watch |
 
 其余并发原语：`Node.onceClose`、`Heartbeat` 的 atomics、`Node` 的读写字节计数、`SessionState` 系列 atomics。

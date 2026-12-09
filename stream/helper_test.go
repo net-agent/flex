@@ -110,3 +110,7 @@ func pushData(s *Stream, payload []byte) {
 	_ = buf.SetPayload(payload)
 	s.HandleCmdPushStreamData(buf)
 }
+
+// available reports the pending receive bytes. It has no production caller; the
+// tests use it to inspect the receive buffer.
+func (s *Stream) available() int { return s.recv.pending() }

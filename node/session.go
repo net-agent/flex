@@ -115,12 +115,6 @@ func (s *Session) SetContextConnector(fn ConnectContextFunc) {
 	s.conn.setContextConnector(fn)
 }
 
-// SetEnableFairConn is retained for API compatibility. Every link now uses the
-// fair writer; this method has no effect.
-//
-// Deprecated: fair scheduling is always enabled by link.Link.
-func (s *Session) SetEnableFairConn(enable bool) {}
-
 // SetConnectTimeout 设置冷启动阶段（首次连接尚未建立）Dial/Watch/PingDomain
 // 等待首次连接完成的最长时间，默认 15s。设为 0 表示不等待（冷启动也 fail-fast）。
 // 可在运行期间调整，对后续调用生效。
@@ -189,11 +183,6 @@ func (s *Session) PingDomain(domain string, timeout time.Duration) (time.Duratio
 		return 0, err
 	}
 	return n.PingDomain(domain, timeout)
-}
-
-// WaitReady 阻塞等待 Node 就绪（已连接）。可用于在 Dial 前等待重连完成。
-func (s *Session) WaitReady(timeout time.Duration) error {
-	return s.conn.waitReady(timeout)
 }
 
 // GetNode 返回当前活跃的 Node，可能为 nil。

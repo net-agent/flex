@@ -25,7 +25,7 @@ type connHooks struct {
 // connManager 管理"当前连接"的生命周期：connector、握手、退避重连、Node
 // 安装与关闭、冷启动门控，以及跨重连的链路配置（调度/FrameTap/超时/日志）。
 //
-// 锁域：mu 保护 node、ready、firstReady 和 listeners。这四者必须同锁——
+// 锁域：mu 保护 node、firstReady 和 listeners。这三者必须同锁——
 // Node 的安装/关闭、监听重放与监听注册互为临界区。
 type connManager struct {
 	connector    ConnectFunc
@@ -49,7 +49,6 @@ type connManager struct {
 	mu         sync.RWMutex
 	node       *Node
 	listeners  *listenerSet
-	ready      chan struct{} // closed when node is ready; recreated each reconnect
 	firstReady chan struct{} // closed once on first Online; never recreated
 
 	trigger   chan struct{} // closed on first use to start connecting
@@ -82,7 +81,6 @@ func newConnManager(connector ConnectFunc, cfg SessionConfig) *connManager {
 		ctx:        ctx,
 		cancel:     cancel,
 		config:     cfg,
-		ready:      make(chan struct{}),
 		firstReady: make(chan struct{}),
 		trigger:    make(chan struct{}),
 		done:       make(chan struct{}),
@@ -128,26 +126,6 @@ func (m *connManager) removeListener(port uint16) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.listeners.remove(port, m.node)
-}
-
-// WaitReady 阻塞等待 Node 就绪（已连接）。可用于在 Dial 前等待重连完成。
-func (m *connManager) waitReady(timeout time.Duration) error {
-	m.mu.RLock()
-	if m.node != nil {
-		m.mu.RUnlock()
-		return nil
-	}
-	ready := m.ready
-	m.mu.RUnlock()
-
-	select {
-	case <-ready:
-		return nil
-	case <-time.After(timeout):
-		return ErrSessionDisconnected
-	case <-m.done:
-		return ErrSessionClosed
-	}
 }
 
 // waitNode 返回当前可用的 Node，必要时触发懒连接。
@@ -363,7 +341,6 @@ func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bo
 	m.epoch.Add(1)
 	node.epoch = m.epoch.Load()
 	m.listeners.attachAll(node)
-	ready := m.ready
 	m.mu.Unlock()
 
 	// Close may race with installation: it can close the Node between the
@@ -374,7 +351,6 @@ func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bo
 	}
 
 	m.setState(SessionOnline, nil) // ★ 触发回调：Connecting → Online
-	close(ready)                   // 状态就绪后再唤醒等待者，保证 WaitReady 返回时已 Online
 	m.onceReady.Do(func() { close(m.firstReady) })
 
 	node.logAt(slog.LevelInfo, logging.ScopeSession, moduleSession, evSessionOnline, "session online",
@@ -390,7 +366,6 @@ func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bo
 
 	m.mu.Lock()
 	m.node = nil
-	m.ready = make(chan struct{}) // 为下一轮重连准备新的 ready channel
 	m.mu.Unlock()
 
 	// Close() 会先关闭 done，再关闭 Node；因此主动关闭时这里应静默退出，

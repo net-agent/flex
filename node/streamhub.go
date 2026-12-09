@@ -52,10 +52,6 @@ func newStreamHub(host *Node, portm *idpool.Pool) *StreamHub {
 	}
 }
 
-func (hub *StreamHub) attachStream(s *stream.Stream, sid uint64) error {
-	return hub.attachStreamWithLabel(s, sid, "")
-}
-
 // attachStreamWithLabel is the production path: sidLabel is the human-readable
 // "src->dst" SID from the frame. Both the stream logger and stream lifecycle
 // records carry it, so a stream error can be joined to its link and to the

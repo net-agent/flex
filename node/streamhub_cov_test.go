@@ -100,7 +100,7 @@ func TestStreamHubLateCloseAfterDetachRepliesAckClose(t *testing.T) {
 	s := stream.NewDialStreamWithEndpoint(n, "late-close", 1, port, "peer", 2, 100, 0)
 	s.SetBoundPort(port)
 	sid := wire.SID{Src: wire.Addr{IP: 1, Port: port}, Dst: wire.Addr{IP: 2, Port: 100}}.Uint64()
-	require.NoError(t, n.streamHub.attachStream(s, sid))
+	require.NoError(t, n.streamHub.attachStreamWithLabel(s, sid, ""))
 
 	// Fully close locally: the detach callback removes the stream from the hub.
 	require.NoError(t, s.CloseRead())

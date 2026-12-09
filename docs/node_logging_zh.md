@@ -115,7 +115,7 @@ scope=stream event=stream_closed link_id=7 epoch=3 domain=agent-a sid=2:100->1:8
 
 ## 6. stream 包日志
 
-Node 在 `StreamHub.attachStream` 时把带以下基字段的 logger 注入 `stream.Stream`：
+Node 在 `StreamHub.attachStreamWithLabel` 时把带以下基字段的 logger 注入 `stream.Stream`：
 
 ```text
 scope=stream module=stream link_id=<link> domain=<domain> ip=<ip> epoch=<epoch> stream_index=<index>

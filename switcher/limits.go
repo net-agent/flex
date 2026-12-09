@@ -85,13 +85,9 @@ const (
 	limitReasonTableFull = "limiter_table_full"
 )
 
-func (l *ipLimiter) allow(ip string) bool {
-	ok, _ := l.allowReason(ip)
-	return ok
-}
-
-// allowReason is allow plus the rejection reason, so callers can distinguish a
-// client that exceeded its token bucket from the fail-closed bucket-table cap.
+// allowReason reports whether ip passes the limiter. The reason lets callers
+// distinguish a client that exceeded its token bucket from the fail-closed
+// bucket-table cap.
 func (l *ipLimiter) allowReason(ip string) (bool, string) {
 	if l == nil || l.rate <= 0 || ip == "" {
 		return true, limitReasonOK

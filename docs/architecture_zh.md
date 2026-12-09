@@ -18,7 +18,7 @@ net.Conn / websocket.Conn
    Stream               net.Conn
 ```
 
-- `wire`：不可变 `Frame`、11B codec、命令表、端点注册表。
+- `wire`：不可变 `Frame`、11B codec、命令表。
 - `link`：唯一知道“握手、加密、调度如何组合”的地方；Node/Context 不接触 `net.Conn`、密钥或字节偏移。
 - `internal/framing`：TCP/WS 的字节/消息帧实现，`packet` 与 `link` 共用。
 
@@ -50,7 +50,7 @@ NewAckData(size uint16, src, dst Addr)
 
 - 回复 = 构造新 Frame，不改原 Frame；`SetCmd`/`SwapSrcDist` 这类可变 API 已从热路径移除。
 - `Codec.EncodeHeader/DecodeHeader` 是唯一知道字节布局的地方；`DecodeHeader` 用命令表校验类别位，类别不一致直接失败。
-- `wire.Registry` 把命令映射到 handler + lane；`RegisterControl/RegisterData/RegisterEmpty` 的参数类型强制选择类别。
+- 命令到 handler 的映射由端点自己维护（`node.Dispatcher` 的 frame map、`switcher.packetRouter` 的 switch）；`ControlCmd`/`DataCmd`/`EmptyCmd` 的静态类型用于在编译期选择类别。
 - `wire/contract_test.go` 解析源码，保证每个 `ControlCmd/DataCmd/EmptyCmd` 常量都在命令表里。
 
 ## link：唯一组合根
@@ -103,7 +103,7 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
   发送控制帧 → 等待应答/超时/拒绝 → 释放端口（dial 成功后端口所有权转给 stream）。
 - `Stream` 用 `stream.Endpoint` 发送 data/ack/close；接收队列持有 `*wire.Frame`，大包零拷贝、小包合并。
 - `Session` 是 Node 之上的重连层，拆为三个单元：
-  - `connManager`：退避循环/当前 Node/冷启动门控/链路配置/状态迁移；`mu` 同时保护 `node`/`ready`/`listeners`，
+  - `connManager`：退避循环/当前 Node/冷启动门控/链路配置/状态迁移；`mu` 同时保护 `node`/`firstReady`/`listeners`，
     保证 Node 安装与关闭、监听重放与注册互斥；单次尝试由内部的 `connAttempt` 承载
     （连接 → 握手 → 建 Node → 交给 connManager 安装并运行）；
   - `listenerSet`：跨重连存活的端口监听意图与 bridge（方法在 `connManager.mu` 下调用）；
@@ -130,7 +130,6 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
 - 旧的 handler 级 `packet.Buffer` 适配层已删除；旧对端只在 `link.NewPacketTransport`（及 `Link.Config.LegacyWire`）的字节层转换，handler 不做二次转换。
 - `packet` 传输同时实现 `internal/framing.Transport`；内置 Node/Switcher 通过该视图读写，第三方 `packet.Conn` 走复制 fallback（`link.NewPacketTransport`）。
 - `node.New` 直连模式仍是明文 legacy wire（`Link.Config.LegacyWire`）；只有 `Connect`/`Session`/`Switcher` 使用 v4。
-- `SetEnableFairConn` 保留为 no-op；公平调度始终由 `link` 启用。
 
 ## 测试与契约
 

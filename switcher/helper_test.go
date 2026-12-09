@@ -55,3 +55,10 @@ func initTestEnv(t *testing.T, domain1, domain2 string) (*Server, *node.Node, *n
 
 	return s, node1, node2
 }
+
+// allow reports whether ip passes the limiter. It exists for tests only;
+// production callers use allowReason so they can log the rejection reason.
+func (l *ipLimiter) allow(ip string) bool {
+	ok, _ := l.allowReason(ip)
+	return ok
+}
