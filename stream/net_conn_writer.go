@@ -81,13 +81,6 @@ func (s *Stream) write(buf []byte) (int, error) {
 		return 0, err
 	}
 
-	stopInterruptWatch := s.startSendInterrupter()
-	defer func() {
-		if stopInterruptWatch != nil {
-			close(stopInterruptWatch)
-		}
-	}()
-
 	err = s.sender.SendData(buf[:sliceSize])
 	if err != nil {
 		s.window.Release(int32(sliceSize))
@@ -165,38 +158,4 @@ func (s *Stream) isWriteDeadlineExceeded() bool {
 	default:
 		return false
 	}
-}
-
-// startSendInterrupter starts a per-send watcher that interrupts the underlying
-// writer if close/deadline happens while SendData is blocked.
-//
-// NOTE(shared-conn):
-// In the default shared net.Conn multiplexing model, sender.CanInterruptWrite()
-// is intentionally false to avoid cross-stream side effects. That means this
-// hook is currently inactive for connWriter and send-stage blocking is not
-// preempted per stream yet.
-func (s *Stream) startSendInterrupter() chan struct{} {
-	if !s.sender.CanInterruptWrite() {
-		return nil
-	}
-	stop := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			case <-s.closeCh:
-				s.sender.InterruptWrite()
-				return
-			case <-s.writeDeadline.Done():
-				// Ignore deadline-reset wakeups (old done channel closed by Set()).
-				if !s.isWriteDeadlineExceeded() {
-					continue
-				}
-				s.sender.InterruptWrite()
-				return
-			}
-		}
-	}()
-	return stop
 }

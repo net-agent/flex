@@ -49,7 +49,7 @@ net.Conn / websocket.Conn
 **硬规则**
 
 1. 只有 `CmdPushStreamData` 是 data；其余带 payload 的命令都是 control，必须加密。
-2. 新增命令必须用 `wire.ControlCmd`/`DataCmd`/`EmptyCmd` 声明，并加入 `wire` 命令表与端点注册表；AST 测试会拒绝未登记/类型不一致的命令。
+2. 新增命令必须用 `wire.ControlCmd`/`DataCmd`/`EmptyCmd` 声明并加入 `wire` 命令表；AST 测试会拒绝未登记/类型不一致的命令。
 3. 控制 payload 不允许以明文出现在线上；数据 payload 必须逐字节原样出现。`link/secure_test.go` 用 canary 断言这两条。
 4. 未知命令直接关闭连接；不猜类别。
 5. `AckPushStreamData` 的 ACK 数在加密头里，不能用 payload 传。

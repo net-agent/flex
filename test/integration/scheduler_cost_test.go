@@ -66,8 +66,8 @@ func TestIntegration_CostBudgetScheduler(t *testing.T) {
 	require.NoError(t, err)
 	go serveProtoService(ln2)
 
-	require.NoError(t, sess1.WaitReady(5*time.Second))
-	require.NoError(t, sess2.WaitReady(5*time.Second))
+	waitSessionOnline(t, sess1, 5*time.Second)
+	waitSessionOnline(t, sess2, 5*time.Second)
 
 	p := testProfile{
 		name:          "cost-budget",

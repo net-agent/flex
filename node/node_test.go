@@ -52,10 +52,10 @@ func TestAttachStream(t *testing.T) {
 	assert.Equal(t, err, errStreamNotFound, "test not found case")
 
 	ctx := stream.New(nil, 0)
-	err = n.streamHub.attachStream(ctx, sid)
+	err = n.streamHub.attachStreamWithLabel(ctx, sid, "")
 	assert.Nil(t, err, "want nil err")
 
-	err = n.streamHub.attachStream(ctx, sid)
+	err = n.streamHub.attachStreamWithLabel(ctx, sid, "")
 	assert.Equal(t, err, ErrSidIsAttached, "sid is attached")
 
 	ret1, err := n.streamHub.getStream(sid)

@@ -47,7 +47,7 @@ func TestSessionFrameTapLifecycle(t *testing.T) {
 		}
 	})
 
-	require.NoError(t, s.WaitReady(2*time.Second))
+	waitSessionReady(t, s)
 	servers := getServers()
 	require.NotEmpty(t, servers)
 	_, err := servers[0].Listen(80)
@@ -81,7 +81,7 @@ func TestSessionFrameTapLifecycle(t *testing.T) {
 		n := s.GetNode()
 		return n != nil && n != oldNode
 	}, 5*time.Second, 5*time.Millisecond, "session should rebuild its node after disconnect")
-	require.NoError(t, s.WaitReady(2*time.Second))
+	waitSessionReady(t, s)
 
 	reconnectBaseline := second.Load()
 	require.Eventually(t, func() bool {
@@ -142,7 +142,7 @@ func TestSessionWatchUnwatchErrorPassThrough(t *testing.T) {
 			t.Error("Serve did not return after Close")
 		}
 	})
-	require.NoError(t, s.WaitReady(2*time.Second))
+	waitSessionReady(t, s)
 
 	domains := manyDomains(maxWatchDomains + 1)
 
@@ -178,7 +178,7 @@ func TestSessionResyncPresenceSnapshot(t *testing.T) {
 			t.Error("Serve did not return after Close")
 		}
 	})
-	require.NoError(t, s.WaitReady(2*time.Second))
+	waitSessionReady(t, s)
 
 	sw := recvSwitcher(t, swCh)
 	defer sw.Close()
@@ -408,7 +408,7 @@ func TestSessionServeBackoffResetsAfterSuccessfulConnect(t *testing.T) {
 		go func() { done <- s.Serve() }()
 
 		// Attempt 1 fails at t=0, attempt 2 succeeds at t=1s.
-		require.NoError(t, s.WaitReady(5*time.Second))
+		waitSessionReady(t, s)
 		synctest.Wait()
 
 		mu.Lock()

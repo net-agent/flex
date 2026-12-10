@@ -91,14 +91,3 @@ func (s *sender) incr() {
 		atomic.AddInt32(s.counter, 1)
 	}
 }
-
-// InterruptWrite is intentionally a no-op for now.
-//
-// NOTE(shared-conn):
-// Multiple streams may multiplex over one shared net.Conn. A transport-level
-// interrupt can impact unrelated streams, so we intentionally do not expose
-// interrupt behavior from the default sender path until a stream-isolated
-// cancellation mechanism is available.
-func (s *sender) InterruptWrite() {}
-
-func (s *sender) CanInterruptWrite() bool { return false }

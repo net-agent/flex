@@ -25,8 +25,9 @@ type connHooks struct {
 // connManager 管理"当前连接"的生命周期：connector、握手、退避重连、Node
 // 安装与关闭、冷启动门控，以及跨重连的链路配置（调度/FrameTap/超时/日志）。
 //
-// 锁域：mu 保护 node、ready、firstReady 和 listeners。这四者必须同锁——
-// Node 的安装/关闭、监听重放与监听注册互为临界区。
+// 锁域：mu 保护 node、nodeChanged、firstReady 和 listeners。它们必须同锁——
+// Node 的安装/关闭、监听重放与监听注册互为临界区，nodeChanged 的关闭/替换
+// 也必须与 node 的读写原子完成，否则等待者会丢失或重复观测状态变更。
 type connManager struct {
 	connector    ConnectFunc
 	connectorCtx ConnectContextFunc
@@ -46,11 +47,11 @@ type connManager struct {
 	// connectTimeout 是冷启动阶段等待首次连接完成的最长时间（纳秒）。
 	connectTimeout atomic.Int64
 
-	mu         sync.RWMutex
-	node       *Node
-	listeners  *listenerSet
-	ready      chan struct{} // closed when node is ready; recreated each reconnect
-	firstReady chan struct{} // closed once on first Online; never recreated
+	mu          sync.RWMutex
+	node        *Node
+	nodeChanged chan struct{} // closed and replaced on every node install/clear
+	listeners   *listenerSet
+	firstReady  chan struct{} // closed once on first Online; never recreated
 
 	trigger   chan struct{} // closed on first use to start connecting
 	onceStart sync.Once
@@ -78,15 +79,15 @@ type connManager struct {
 func newConnManager(connector ConnectFunc, cfg SessionConfig) *connManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &connManager{
-		connector:  connector,
-		ctx:        ctx,
-		cancel:     cancel,
-		config:     cfg,
-		ready:      make(chan struct{}),
-		firstReady: make(chan struct{}),
-		trigger:    make(chan struct{}),
-		done:       make(chan struct{}),
-		logger:     logging.From(slog.Default()),
+		connector:   connector,
+		ctx:         ctx,
+		cancel:      cancel,
+		config:      cfg,
+		firstReady:  make(chan struct{}),
+		trigger:     make(chan struct{}),
+		done:        make(chan struct{}),
+		nodeChanged: make(chan struct{}),
+		logger:      logging.From(slog.Default()),
 	}
 	m.listeners = newListenerSet(m.done, m.removeListener)
 	m.schedCfg = sched.DefaultSchedulerConfig()
@@ -112,6 +113,57 @@ func (m *connManager) current() *Node {
 	return m.node
 }
 
+// setNodeLocked 更新当前 Node，并广播一次变更。
+// 实现上 close 旧 channel 并换新：等待者 select 到关闭后重新读取状态，
+// 不会因为"先检查后等待"的窗口丢掉一次变更。必须在 m.mu 写锁下调用。
+func (m *connManager) setNodeLocked(n *Node) {
+	m.node = n
+	close(m.nodeChanged)
+	m.nodeChanged = make(chan struct{})
+}
+
+// waitNodeContext 等待当前 Node 可用。与 waitNode 不同，它不做冷启动/Fail-fast
+// 区分：未连接时一直等到下一次 Node 变更、ctx 结束或 Session 关闭。
+// 返回的 Node 可能在返回后立刻断开（TOCTOU），需要原子语义的调用方应使用
+// callOnNode，在 Node 断开时等待下一代重试。
+func (m *connManager) waitNodeContext(ctx context.Context) (*Node, error) {
+	return m.waitNodeFor(ctx, func(n *Node) bool { return n != nil })
+}
+
+// waitNodeAfter 等待 old 被替换后返回新 Node。用于 Node 在操作过程中断开：
+// 只等"新一代连接"，不会把同一个旧 Node 再返回一次。
+func (m *connManager) waitNodeAfter(ctx context.Context, old *Node) (*Node, error) {
+	return m.waitNodeFor(ctx, func(n *Node) bool { return n != nil && n != old })
+}
+
+// waitNodeFor 是等待逻辑的唯一实现：任何一次 Node 变更都会唤醒等待者并
+// 重新检查 ready，避免"先检查后等待"丢失唤醒。
+func (m *connManager) waitNodeFor(ctx context.Context, ready func(*Node) bool) (*Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.enable()
+
+	for {
+		if m.stopped() {
+			return nil, ErrSessionClosed
+		}
+		m.mu.RLock()
+		n, changed := m.node, m.nodeChanged
+		m.mu.RUnlock()
+		if ready(n) {
+			return n, nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-m.done:
+			return nil, ErrSessionClosed
+		}
+	}
+}
+
 func (m *connManager) epochValue() uint64 { return m.epoch.Load() }
 
 // listen 注册一个端口监听。该监听跨重连存活，Node 重建后自动重新注册。
@@ -128,26 +180,6 @@ func (m *connManager) removeListener(port uint16) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.listeners.remove(port, m.node)
-}
-
-// WaitReady 阻塞等待 Node 就绪（已连接）。可用于在 Dial 前等待重连完成。
-func (m *connManager) waitReady(timeout time.Duration) error {
-	m.mu.RLock()
-	if m.node != nil {
-		m.mu.RUnlock()
-		return nil
-	}
-	ready := m.ready
-	m.mu.RUnlock()
-
-	select {
-	case <-ready:
-		return nil
-	case <-time.After(timeout):
-		return ErrSessionDisconnected
-	case <-m.done:
-		return ErrSessionClosed
-	}
 }
 
 // waitNode 返回当前可用的 Node，必要时触发懒连接。
@@ -358,12 +390,12 @@ func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bo
 		return false
 	default:
 	}
-	m.node = node
 	// 新连接代数：下一次快照应用走权威重置路径
 	m.epoch.Add(1)
 	node.epoch = m.epoch.Load()
 	m.listeners.attachAll(node)
-	ready := m.ready
+	// 在解锁前广播，保证等待者拿到 Node 时监听已重放完毕。
+	m.setNodeLocked(node)
 	m.mu.Unlock()
 
 	// Close may race with installation: it can close the Node between the
@@ -374,7 +406,6 @@ func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bo
 	}
 
 	m.setState(SessionOnline, nil) // ★ 触发回调：Connecting → Online
-	close(ready)                   // 状态就绪后再唤醒等待者，保证 WaitReady 返回时已 Online
 	m.onceReady.Do(func() { close(m.firstReady) })
 
 	node.logAt(slog.LevelInfo, logging.ScopeSession, moduleSession, evSessionOnline, "session online",
@@ -389,8 +420,7 @@ func (m *connManager) serveNode(node *Node, attempt int64, started time.Time) bo
 	serveErr := node.Serve() // 阻塞直到断线
 
 	m.mu.Lock()
-	m.node = nil
-	m.ready = make(chan struct{}) // 为下一轮重连准备新的 ready channel
+	m.setNodeLocked(nil)
 	m.mu.Unlock()
 
 	// Close() 会先关闭 done，再关闭 Node；因此主动关闭时这里应静默退出，
@@ -448,7 +478,7 @@ func (m *connManager) close() error {
 			listeners = len(node.GetListeners())
 			node.setCloseReason("session_closed")
 			node.Close()
-			m.node = nil
+			m.setNodeLocked(nil)
 		}
 		m.mu.Unlock()
 		m.setState(SessionClosed, nil) // ★ 触发回调

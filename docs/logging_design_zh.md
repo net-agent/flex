@@ -43,7 +43,6 @@ func From(base *slog.Logger) *Logger
 func (l *Logger) With(args ...any) *Logger
 func (l *Logger) Slog() *slog.Logger
 func (l *Logger) Event(level slog.Level, event, msg string, attrs ...any)
-func (l *Logger) EventContext(ctx context.Context, level slog.Level, event, msg string, attrs ...any)
 ```
 
 约定：

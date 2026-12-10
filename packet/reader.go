@@ -9,7 +9,6 @@ import (
 )
 
 var (
-	ErrSetDeadlineFailed = errors.New("set deadline failed")
 	ErrReadHeaderFailed  = errors.New("read header failed")
 	ErrReadPayloadFailed = errors.New("read payload failed")
 )

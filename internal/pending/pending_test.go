@@ -115,6 +115,44 @@ func TestRemoveUnblocksWaiter(t *testing.T) {
 	require.Equal(t, 0, r.Len())
 }
 
+func TestCloseAllFailsWaitersAndClearsTable(t *testing.T) {
+	var r Requests[int]
+
+	ch1, err := r.Register(1)
+	require.NoError(t, err)
+	ch2, err := r.Register(2)
+	require.NoError(t, err)
+	require.Equal(t, 2, r.Len())
+
+	closeErr := assert.AnError
+	r.CloseAll(closeErr)
+
+	for _, ch := range []<-chan Result[int]{ch1, ch2} {
+		select {
+		case res := <-ch:
+			require.ErrorIs(t, res.Err, closeErr)
+		case <-time.After(time.Second):
+			t.Fatal("CloseAll did not unblock the waiter")
+		}
+	}
+	assert.Equal(t, 0, r.Len())
+
+	// 已在关闭前摘除的条目不会被 Complete 二次投递。
+	assert.ErrorIs(t, r.Complete(1, 0, nil), ErrNotFound)
+
+	// 关闭后等待表终止：新的控制面请求不能再注册。
+	_, err = r.Register(3)
+	assert.ErrorIs(t, err, ErrClosed)
+}
+
+func TestCloseAllWithoutWaiters(t *testing.T) {
+	var r Requests[int]
+	r.CloseAll(assert.AnError)
+	assert.Equal(t, 0, r.Len())
+	_, err := r.Register(1)
+	assert.ErrorIs(t, err, ErrClosed)
+}
+
 func TestConcurrency(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var r Requests[int]

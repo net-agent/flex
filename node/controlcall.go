@@ -1,6 +1,8 @@
 package node
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -19,10 +21,13 @@ const (
 	callWriteFailed callStage = iota // SendFrame failed
 	callTimeout                      // no ack before the deadline (or the waiter was closed)
 	callRejected                     // the peer answered with an error
+	callCanceled                     // the caller's context ended before an ack arrived
+	callAborted                      // the local Node closed while the request was in flight
 )
 
 // controlRequest describes one request/response exchange.
 type controlRequest struct {
+	ctx     context.Context // optional; nil means only timeout applies
 	cmd     wire.ControlCmd
 	dst     wire.Addr
 	payload []byte
@@ -64,6 +69,12 @@ func controlRoundTrip[T any](
 ) (T, error) {
 	var zero T
 
+	if req.ctx != nil {
+		if err := req.ctx.Err(); err != nil {
+			return zero, err
+		}
+	}
+
 	port, err := ports.Allocate()
 	if err != nil {
 		host.tracePortExhausted(policy.poolName, err)
@@ -85,6 +96,10 @@ func controlRoundTrip[T any](
 
 	ch, err := waiters.Register(port)
 	if err != nil {
+		if errors.Is(err, pending.ErrClosed) {
+			// 等待表已随 Node.Close 终止：这不是业务错误，按连接已关闭处理。
+			return zero, errNodeClosed
+		}
 		return zero, err
 	}
 	defer waiters.Remove(port)
@@ -101,6 +116,12 @@ func controlRoundTrip[T any](
 		return zero, err
 	}
 
+	// ctxDone 在有 ctx 时参与等待；nil channel 在 select 中永远阻塞。
+	var ctxDone <-chan struct{}
+	if req.ctx != nil {
+		ctxDone = req.ctx.Done()
+	}
+
 	select {
 	case res, ok := <-ch:
 		if !ok {
@@ -108,11 +129,18 @@ func controlRoundTrip[T any](
 			return zero, policy.timeoutErr
 		}
 		if res.Err != nil {
-			policy.fail(callRejected)
+			if errors.Is(res.Err, errNodeClosed) {
+				policy.fail(callAborted)
+			} else {
+				policy.fail(callRejected)
+			}
 			return zero, res.Err
 		}
 		release = !policy.keepPort
 		return res.Val, nil
+	case <-ctxDone:
+		policy.fail(callCanceled)
+		return zero, req.ctx.Err()
 	case <-time.After(req.timeout):
 		policy.fail(callTimeout)
 		return zero, policy.timeoutErr

@@ -131,6 +131,11 @@ go sess.Serve()
 ln, err := sess.Listen(80)
 ```
 
+需要等待重连或精细控制超时，可用 `sess.DialContext(ctx, addr)` /
+`sess.PingDomainContext(ctx, domain, timeout)`：它们在冷启动/重连期间阻塞等待，
+只对底层连接断开重试；对端拒绝、协议超时等业务错误原样返回，Session 关闭返回
+`ErrSessionClosed`。
+
 ## 示例
 
 | 示例 | 说明 |
@@ -196,6 +201,11 @@ Session 通过 `GetState()`、`GetLastErr()`、`GetReconnectCount()` 和 `OnStat
 
 Switcher 按 `switcher.Limits` 拒绝超额的连接、流与 presence 订阅（可用 `SetLimits` 调整），
 按 IP 限制握手速率，并丢弃源地址与认证节点不一致的数据包。
+
+## 版本与 API 暴露面
+
+发布版本规则与兼容契约见 [docs/versioning_zh.md](docs/versioning_zh.md)；
+当前支持的 Go API 面与 v5 收敛计划见 [docs/api_surface_zh.md](docs/api_surface_zh.md)。
 
 ## 许可证
 

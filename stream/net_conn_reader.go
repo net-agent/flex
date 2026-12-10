@@ -67,9 +67,4 @@ func (s *Stream) isReadDeadlineExceeded() bool {
 	}
 }
 
-// available 返回当前可读字节数，供测试与观测使用。
-func (s *Stream) available() int {
-	return s.recv.pending()
-}
-
 var _ io.Reader = (*Stream)(nil)

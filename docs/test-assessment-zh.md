@@ -198,7 +198,7 @@
 ### 3.5 `node` — 3.4 / 5
 
 **做得好的**
-- Session 生命周期主干完整：懒连接、`WaitReady`、`Close` 幂等、断线重连、listener 重注册都有断言。
+- Session 生命周期主干完整：懒连接、`Close` 幂等、断线重连、listener 重注册都有断言。
 - 三处 Close 与建连/握手/装 Node 的竞态被专门覆盖（`node/session_test.go:1264,1295,1325`）。
 - presence 的 stale/gap/自动重订阅、observe/streamhub/window 的 trace、SID 复用、窗口对称协商都有测试。
 - `node/session_test.go` 文件头列了“按函数”的覆盖目标与未覆盖原因，可维护性好。
@@ -612,7 +612,7 @@ require.NoError(t, node1.WriteBuffer(pbuf))
 
 ### P1：统一测试基础设施（3–5 天）
 
-6. 新增 `internal/testutil`：`newPipe(t)`、`waitReady(t, …)`、`eventually`、`quietLogger`、`freePort`。
+6. 新增 `internal/testutil`：`newPipe(t)`、`waitOnline(t, …)`、`eventually`、`quietLogger`、`freePort`。
 7. 引入 goleak `TestMain`，先修存量泄漏（stream Pipe、switcher 环境）。
 8. 断言规范化：`require` 前置、`assert` 多检查、禁止 goroutine 内 fatal；删除 `sl, _ :=` 吞错。
 9. 用 synctest 替换 node/stream 的时间等待；其余 sleep 改 `Eventually`。

@@ -1,7 +1,6 @@
 package switcher
 
 import (
-	"log"
 	"testing"
 	"time"
 
@@ -52,14 +51,7 @@ func TestAttachCtx(t *testing.T) {
 		t.Errorf("expected domain claim rolled back, got %v", err)
 	}
 
-	// print
-	table := s.registry.formatRecords()
-	for index, row := range table {
-		log.Printf("%v: %v\n", index, row)
-	}
-	<-time.After(time.Millisecond * 100)
 	s.registry.detach(ctx2)
-	s.registry.formatRecords()
 }
 
 func TestAttachErr_GetIP(t *testing.T) {

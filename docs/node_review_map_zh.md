@@ -40,7 +40,7 @@ link.Link（一条物理连接：握手/加密/公平写）
 | 6 | `node/pinger.go` + `node/watcher.go` | 控制面两个 RPC 的请求与应答处理 |
 | 7 | `node/presence_view.go` | 版本单调、缺口检测、权威重置的语义 |
 | 8 | `node/observe.go` | `Inspect`/`Trace`/失败计数器的数据来源 |
-| 9 | `node/session.go` → `session_conn.go` → `session_attempt.go` → `session_listener.go` → `session_presence.go` | 重连时哪些状态保留、哪些重建 |
+| 9 | `node/session.go` → `session_conn.go` → `session_attempt.go` → `session_call.go` → `session_listener.go` → `session_presence.go` | 重连时哪些状态保留、哪些重建；`DialContext` 如何在断线时等下一代 |
 
 ## 3. Node 组件地图
 
@@ -68,8 +68,9 @@ link.Link（一条物理连接：握手/加密/公平写）
 | 单元 | 文件 | 拥有 | 锁 | goroutine |
 |---|---|---|---|---|
 | `Session` | `session.go` | 仅两个指针：`conn`、`pres`；公开 API 门面与装配 | 无自有锁 | 无 |
-| `connManager` | `session_conn.go` | 退避循环、当前 `node`、`ready`/`firstReady`、`trigger`/`done`、state/lastErr/reconnects、epoch、link 配置、`listenerSet` | `schedMu`、`mu` | `serve` 循环、每次重连的 `onOnline` |
+| `connManager` | `session_conn.go` | 退避循环、当前 `node`、`nodeChanged`、`firstReady`、`trigger`/`done`、state/lastErr/reconnects、epoch、link 配置、`listenerSet` | `schedMu`、`mu` | `serve` 循环、每次重连的 `onOnline` |
 | `connAttempt` | `session_attempt.go` | 一次连接尝试的临时资源：`conn`/`lnk`/`ip`/`node`，以及连接→握手→建 Node 的阶段 | 无自有锁（serve goroutine 独占） | 每次握手的看护协程 |
+| `callOnNode` | `session_call.go` | `DialContext`/`PingDomainContext` 共用的执行/重试内核；`nodeGone` 判定断线错误 | 无自有锁（经 `connManager.mu` 读快照） | 无（调用方 goroutine） |
 | `listenerSet` | `session_listener.go` | `map[port]*SessionListener`、`bridge` | **无自有锁**：方法约定在 `connManager.mu` 下调用 | 每个 listener × 每个 Node 一个 `bridge` |
 | `presenceState` | `session_presence.go` | `watched`、`handler`、`view`、`viewEpoch`、`resyncing` | `mu` | gap 时 `resync`（按域名去重） |
 
@@ -87,7 +88,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | `StreamHub.closedMut` | `closedStates` 环形区 + `closedSeq` | `GetClosedStates` 只读快照 |
 | `Watcher.hmut` | presence handler | 可运行期替换 |
 | `PresenceView.mu` | 本地 presence 状态 | 版本单调/权威重置都可能在锁外先判断 |
-| `connManager.mu` | `node`、`ready`、`firstReady`、`listeners` | **锁域：`conn.mu` 覆盖 listenerSet**（后者不自带锁）；持锁期间不做网络 IO（`node.Listen` 是本地操作） |
+| `connManager.mu` | `node`、`firstReady`、`listeners` | **锁域：`conn.mu` 覆盖 listenerSet**（后者不自带锁）；持锁期间不做网络 IO（`node.Listen` 是本地操作） |
 | `presenceState.mu` | `watched`、`handler`、`viewEpoch`、`logger` | 与 `conn.mu` **不嵌套**：先取节点、释放锁，再发 Watch |
 
 其余并发原语：`Node.onceClose`、`Heartbeat` 的 atomics、`Node` 的读写字节计数、`SessionState` 系列 atomics。
@@ -130,7 +131,7 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | 改端口分配 | `node.go` 的 `newNodeWithLink` 三个池、dialer/listen/streamhub/pinger/watcher 的使用、`Inspect` 的 `PortPools`、端口耗尽 Trace |
 | 改 presence | `presence_view.go` 语义、`watcher.go`（单连接）、`session_presence.go`（跨连接）、`switcher/presence.go`、`epoch` 使用点 |
 | 改日志事件/级别/字段 | `docs/node_logging_zh.md`、`event.go`/`log.go`、`internal/logging`、`log_test.go`、各调用点的 `scope`/`component`/`link_id`/`sid` 关联；switcher 侧同步 `docs/logging_zh.md`、`docs/logging_design_zh.md` |
-| 改重连行为 | `session_conn.go` 的 `serve`/`serveNode`、`session_attempt.go` 的 `connAttempt.run`、冷启动 `waitNode`、listener 重放、`presenceState.onNodeOnline`、`session_test.go` 的状态机用例 |
+| 改重连行为 | `session_conn.go` 的 `serve`/`serveNode`/`nodeChanged`、`session_attempt.go` 的 `connAttempt.run`、冷启动 `waitNode`、`session_call.go` 的 `waitNodeContext`/`callOnNode`、listener 重放、`presenceState.onNodeOnline`、`session_test.go` 的状态机用例 |
 | 改 Dispatcher lane | 两条 channel 的容量与发送点、`stop()` 竞态、旧注册 API 的转换路径、frame 所有权注释 |
 | 加配置 setter | `Session` 门面、`connManager` 字段、`configureNode` 注入点（重连后仍生效）、文档的 "仅在 Serve 前调用" 说明 |
 
@@ -185,6 +186,8 @@ listener，必须与 Node 安装/关闭处在同一临界区，否则会出现"�
 | `observe_test.go` | `Inspect`/`RatesSince`/`Trace`、端口池快照 |
 | `connect_test.go` | v4 握手与 `Connect` 错误路径 |
 | `session_test.go` | 状态机、重连、冷启动、listener 重放、presence、Close、FrameTap |
+| `session_context_test.go` | `DialContext`/`PingDomainContext` 的重连等待、ctx 超时、Session 关闭、拒绝不重试 |
+| `session_call_test.go` | `callOnNode`/`nodeGone`/`waitNodeContext`/`waitNodeAfter`、control 请求 ctx 取消、Node.Close 中断在途 Dial/Ping |
 | `session_cov_test.go` | 错误路径、重同步失败、退避、连接器边界 |
 | `scheduler_test.go` | 调度配置 |
 | `misc_cov_test.go` | 心跳分支等零散路径 |
@@ -236,3 +239,8 @@ COVERAGE_MIN=95 ./coverage_test.sh    # 全仓覆盖率
 dial/ping/watch 共用 `controlRoundTrip`、Session 拆为 `connManager` + `listenerSet` + `presenceState`
 （`session.go` 从 776 行降到约 270 行）。现状度量：22 个生产文件（含 `doc.go`、`event.go`、`log.go`），`node` 包语句覆盖率约 98%，
 未覆盖语句集中于不可能触发的错误分支。
+
+**追加（2026-12，错误风暴治理）**：`Session` 新增 `DialContext`/`PingDomainContext`（不改 `Dial`/`PingDomain`
+的 fail-fast 语义），`connManager` 用 `nodeChanged` 广播替代状态轮询；`controlRoundTrip` 支持 ctx 取消，
+`Node.Close` 会 drain dialer/pinger/watcher 的 pending，让在途控制请求立即返回。新增
+`node/session_call.go`、`session_call_test.go`、`session_context_test.go`。

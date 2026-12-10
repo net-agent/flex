@@ -149,7 +149,7 @@ func TestAttachStream_OnDetachReleasesPortAndRecordsState(t *testing.T) {
 	s := stream.New(nil, 0)
 	s.SetBoundPort(port)
 
-	err = hub.attachStream(s, sid)
+	err = hub.attachStreamWithLabel(s, sid, "")
 	assert.Nil(t, err)
 
 	err = s.CloseRead()
@@ -189,7 +189,7 @@ func TestAttachStream_OnDetachDoesNotDeleteReusedSID(t *testing.T) {
 	assert.Nil(t, err)
 	s1 := stream.New(nil, 0)
 	s1.SetBoundPort(port1)
-	assert.Nil(t, hub.attachStream(s1, sid))
+	assert.Nil(t, hub.attachStreamWithLabel(s1, sid, ""))
 
 	// Simulate external map replacement before old stream's detach callback fires.
 	hub.streams.Delete(sid)
@@ -198,7 +198,7 @@ func TestAttachStream_OnDetachDoesNotDeleteReusedSID(t *testing.T) {
 	assert.Nil(t, err)
 	s2 := stream.New(nil, 0)
 	s2.SetBoundPort(port2)
-	assert.Nil(t, hub.attachStream(s2, sid))
+	assert.Nil(t, hub.attachStreamWithLabel(s2, sid, ""))
 
 	assert.Nil(t, s1.CloseRead())
 	assert.Nil(t, s1.CloseWrite())
@@ -362,7 +362,7 @@ func TestAttachStream_StreamClosedFiresAtDetach(t *testing.T) {
 	n.streamHub.detachRetention = time.Hour
 
 	s := stream.New(nil, 0)
-	assert.Nil(t, n.streamHub.attachStream(s, sid))
+	assert.Nil(t, n.streamHub.attachStreamWithLabel(s, sid, ""))
 
 	assert.Nil(t, s.CloseRead())
 	assert.Nil(t, s.CloseWrite()) // detach 在此发生，回调同步执行
@@ -391,7 +391,7 @@ func TestAttachStream_StreamClosedNotRepeatedAtCleanup(t *testing.T) {
 	n.streamHub.detachRetention = 20 * time.Millisecond
 
 	s := stream.New(nil, 0)
-	assert.Nil(t, n.streamHub.attachStream(s, uint64(778)))
+	assert.Nil(t, n.streamHub.attachStreamWithLabel(s, uint64(778), ""))
 	assert.Nil(t, s.CloseRead())
 	assert.Nil(t, s.CloseWrite())
 	assert.Equal(t, int32(1), atomic.LoadInt32(&closes), "event should fire at detach")

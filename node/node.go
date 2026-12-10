@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -24,6 +25,11 @@ var (
 	ErrWriterIsNil   = errors.New("writer is nil")
 	ErrNodeIsStopped = errors.New("node is stopped")
 	ErrRepeatRun     = errors.New("repeat run detected")
+
+	// errNodeClosed 结束 Node 关闭时仍在等待控制面应答的请求。
+	// 不导出：Session 的 ctx 接口会在看到该错误后等待下一代连接重试，
+	// fail-fast 接口仍沿用原有错误面。
+	errNodeClosed = errors.New("node closed")
 )
 
 var (
@@ -304,6 +310,12 @@ func (node *Node) Dial(addr string) (*stream.Stream, error) {
 	return node.dialer.Dial(addr)
 }
 
+// dialContext 是 Dial 的 ctx 版本，供 Session 的重试内核使用：ctx 同时约束
+// OpenStream 应答等待，取消后本地端口会被释放，迟到 ACK 由 dialer 回收。
+func (node *Node) dialContext(ctx context.Context, addr string) (*stream.Stream, error) {
+	return node.dialer.dialContext(ctx, addr)
+}
+
 // DialDomain 通过域名创建虚拟流。
 func (node *Node) DialDomain(domain string, port uint16) (*stream.Stream, error) {
 	return node.dialer.DialDomain(domain, port)
@@ -330,6 +342,11 @@ func (node *Node) SetDetachRetention(d time.Duration) {
 // PingDomain 对指定节点进行连通性测试并返回 RTT。domain 为空时返回到中转节点的 RTT。
 func (node *Node) PingDomain(domain string, timeout time.Duration) (time.Duration, error) {
 	return node.pinger.PingDomain(domain, timeout)
+}
+
+// pingDomainContext 是 PingDomain 的 ctx 版本，供 Session 的重试内核使用。
+func (node *Node) pingDomainContext(ctx context.Context, domain string, timeout time.Duration) (time.Duration, error) {
+	return node.pinger.pingDomainContext(ctx, domain, timeout)
 }
 
 // Watch 订阅一组 named node 的上下线状态，返回这些节点的当前状态快照。
@@ -486,13 +503,19 @@ func (node *Node) Close() error {
 		// 2. 停止 Dispatcher，不再接受新的 dispatch
 		node.dispatcher.stop()
 
-		// 3. 关闭所有 Listener，解除阻塞在 Accept() 上的 goroutine
+		// 3. 结束所有在途控制面请求，避免 Dial/Ping/Watch 挂到各自超时。
+		//    Session 的 ctx 接口据此立即感知断线并等待下一次重连。
+		node.dialer.pending.CloseAll(errNodeClosed)
+		node.pinger.pending.CloseAll(errNodeClosed)
+		node.watcher.pending.CloseAll(errNodeClosed)
+
+		// 4. 关闭所有 Listener，解除阻塞在 Accept() 上的 goroutine
 		node.listenHub.closeAllListeners()
 
-		// 4. 关闭所有活跃 Stream，释放本地资源（不走网络协商）
+		// 5. 关闭所有活跃 Stream，释放本地资源（不走网络协商）
 		node.streamHub.closeAllStreams()
 
-		// 5. 关闭底层连接，使 readLoop 退出
+		// 6. 关闭底层连接，使 readLoop 退出
 		if node.lnk != nil {
 			_ = node.lnk.Close()
 		}

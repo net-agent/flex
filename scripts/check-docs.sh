@@ -29,9 +29,48 @@ stale_patterns=(
   "dialPbuf"
   "bufferToFrame"
   "detachStream"
+  # Session API cleanup (2026-12): WaitReady removed. Callers observe
+  # GetState/OnStateChange instead.
+  "WaitReady"
+  # 2026-12 dead-code cleanup: no-op deprecated methods, unused exported
+  # identifiers, and the unused wire command registry.
+  "SetEnableFairConn"
+  "wire.Registry"
+  "NewRegistry"
+  "LaneControl"
+  "LaneOrdered"
+  "MustRegisterControl"
+  "MustRegisterData"
+  "MustRegisterEmpty"
+  "ErrLocalPortUsed"
+  "ErrUnexpectedNilResponse"
+  "ServerError"
+  "ErrSetDeadlineFailed"
+  "LogReadBufferHeader"
+  "LogWriteBufferHeader"
+  "DNSIP"
+  "packet.VERSION"
+  "EventContext"
+  "formatRecords"
+)
+
+# 版本/API 决策文档需要引用已删除的符号作为历史记录，跳过陈旧 API 检查。
+stale_exempt=(
+  "docs/versioning_zh.md"
+  "docs/api_surface_zh.md"
 )
 
 while IFS= read -r doc; do
+  skip=0
+  for ex in "${stale_exempt[@]}"; do
+    if [ "${doc#./}" = "$ex" ]; then
+      skip=1
+      break
+    fi
+  done
+  if [ "$skip" -eq 1 ]; then
+    continue
+  fi
   for pattern in "${stale_patterns[@]}"; do
     # -w keeps a pattern such as "handleAckOpenStream" from matching the
     # current "handleAckOpenStreamFrame" identifier.

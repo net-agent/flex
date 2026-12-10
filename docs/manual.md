@@ -148,7 +148,7 @@ srv.SetSchedulerConfig(switcher.SchedulerConfig{
 })
 ```
 
-`SetSchedulerConfig` must be called before `Serve`; existing connections keep the policy they were created with. `SetEnableFairConn(false)` is retained for API compatibility and is now a no-op — the link always enables fair scheduling. Control packets (Open/ACK/Ping/CloseAck, Presence) use the high-priority control channel and are not charged against the data budget.
+`SetSchedulerConfig` must be called before `Serve`; existing connections keep the policy they were created with. The link always enables fair scheduling. Control packets (Open/ACK/Ping/CloseAck, Presence) use the high-priority control channel and are not charged against the data budget.
 
 ---
 
@@ -283,7 +283,38 @@ err = n.Unwatch(3*time.Second, "agent-1")
 
 `Session` connects lazily: the first `Listen`/`Dial`/`Watch`/`PingDomain` call triggers `Serve` to start connecting. During the initial connect (before the session has ever been online), `Dial`/`Watch`/`PingDomain` block until the first connect completes instead of failing immediately. The wait is bounded by `SetConnectTimeout` (default 15s; 0 disables waiting) and returns `ErrSessionConnectTimeout` on expiry.
 
-Once the session has been online, the semantics switch to fail-fast: while reconnecting, `Dial`/`Watch`/`PingDomain` return `ErrSessionDisconnected` immediately; combine with `WaitReady` or the state-change callback to wait out a reconnect.
+Once the session has been online, the semantics switch to fail-fast: while reconnecting, `Dial`/`Watch`/`PingDomain` return `ErrSessionDisconnected` immediately; use the state-change callback (`OnStateChange`) or `GetState` to wait out a reconnect, and back off instead of retrying tightly.
+
+### Session: Cancellable Dial / PingDomain
+
+Callers that need to wait for recovery or control the deadline precisely should use `DialContext` / `PingDomainContext`:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+// Blocks through cold start / reconnect and dials as soon as a connection is
+// available. ctx also bounds the OpenStream ack wait.
+st, err := sess.DialContext(ctx, "agent-a:80")
+switch {
+case err == nil:
+    // ...
+case errors.Is(err, node.ErrSessionClosed):
+    // the Session was closed permanently
+case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+    // no usable connection within the budget
+default:
+    // peer rejection, port exhaustion, ...: never retried
+}
+
+// Health probes work the same way
+rtt, err := sess.PingDomainContext(ctx, "agent-a", time.Second)
+```
+
+- If the underlying Node dies during the call, the operation waits for the next reconnect and retries. Only "connection is gone" is retried; peer rejections and protocol timeouts are returned unchanged.
+- The cold-start wait ignores `SetConnectTimeout` (that setting only applies to the non-ctx `Dial`/`Watch`/`PingDomain`); a closed Session returns `ErrSessionClosed` and ctx expiry returns `ctx.Err()`.
+- `PingDomainContext`'s `timeout` remains the per-round-trip protocol limit; whichever of ctx and timeout expires first wins.
+- Like `Dial`, the first call triggers the lazy connect. `DialContext` only retries while stream creation has not succeeded; a duplicate remote OpenStream is not ruled out.
 
 ### Session: Presence Across Reconnects
 
@@ -313,9 +344,8 @@ sess.OnStateChange(func(old, new node.SessionState) { // call before Serve
     log.Printf("session %v -> %v", old, new)
 })
 
-err := sess.WaitReady(5 * time.Second) // block until online
-node := sess.GetNode()                 // current *Node (may be nil); all Node
-                                       // observability APIs apply to it
+node := sess.GetNode() // current *Node (may be nil); all Node
+                       // observability APIs apply to it
 ```
 
 `sess.SetLogger` / `sess.SetTrace` are re-injected into the rebuilt `Node`

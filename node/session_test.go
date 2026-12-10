@@ -14,7 +14,6 @@
 //   Dial             — 冷启动等待首次连接 | 连接超时 | 已关闭 | 重连中 fail-fast | 正常委托
 //   PingDomain       — 冷启动等待首次连接并代理到底层 Node
 //   Watch            — 冷启动等待首次连接 | 超时返回错误但意图已记录 | 离线 Unwatch
-//   WaitReady        — 已就绪 | 超时 | Session 已关闭 | 等待后就绪
 //   Serve            — 启动前已关闭 | connector 失败+backoff 中 Close | 断线重连
 //   Close            — 有活跃 Node | 无 Node | 幂等
 //   bridge           — nl.Accept 错误退出 | 正常转发 | sl.done 退出 | session.done 退出
@@ -57,6 +56,13 @@ func testSessionConfig() SessionConfig {
 // server 端在 goroutine 中完成握手并创建 Node。
 // getServers 会等待所有 pending 的 server 创建完成后返回。
 func newTestConnector() (connector func() (packet.Conn, error), getServers func() []*Node) {
+	return newTestConnectorWithServerHook(nil)
+}
+
+// newTestConnectorWithServerHook 与 newTestConnector 相同，但在每个 server Node
+// 开始 Serve 之前调用 hook。用于预注册监听端口，避免重连后的 Dial 与
+// Listen 之间出现竞态。
+func newTestConnectorWithServerHook(hook func(*Node)) (connector func() (packet.Conn, error), getServers func() []*Node) {
 	var mu sync.Mutex
 	var servers []*Node
 	var wg sync.WaitGroup
@@ -81,6 +87,9 @@ func newTestConnector() (connector func() (packet.Conn, error), getServers func(
 			server := NewFromLink(lnk)
 			server.SetIP(2)
 			server.SetDomain(hs.Domain)
+			if hook != nil {
+				hook(server)
+			}
 			go server.Serve()
 
 			mu.Lock()
@@ -107,7 +116,7 @@ func TestNewSession(t *testing.T) {
 	assert.NotNil(t, s)
 	assert.Nil(t, s.conn.node)
 	assert.NotNil(t, s.conn.listeners)
-	assert.NotNil(t, s.conn.ready)
+	assert.NotNil(t, s.conn.nodeChanged)
 	assert.NotNil(t, s.conn.done)
 	assert.NotNil(t, s.pres)
 }
@@ -164,7 +173,7 @@ func TestSessionListenWhileRunning(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 在运行中注册 Listener
 	sl, err := s.Listen(80)
@@ -209,7 +218,7 @@ func TestSessionDialConnected(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	servers := getServers()
 	_, err := servers[0].Listen(80)
@@ -283,7 +292,7 @@ func TestSessionDialFailFastWhenReconnecting(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 	servers := getServers()
 	servers[0].Close() // 触发断线
 
@@ -299,41 +308,7 @@ func TestSessionDialFailFastWhenReconnecting(t *testing.T) {
 
 	// 放行重连，session 恢复
 	close(gate)
-	assert.Nil(t, s.WaitReady(5*time.Second))
-}
-
-// --- WaitReady ---
-
-func TestSessionWaitReadyAlreadyReady(t *testing.T) {
-	s := NewSession(nil, SessionConfig{})
-	s.conn.node = New(nil) // 模拟已连接
-	assert.Nil(t, s.WaitReady(time.Millisecond))
-}
-
-func TestSessionWaitReadyTimeout(t *testing.T) {
-	s := NewSession(nil, SessionConfig{})
-	err := s.WaitReady(50 * time.Millisecond)
-	assert.Equal(t, ErrSessionDisconnected, err)
-}
-
-func TestSessionWaitReadySessionClosed(t *testing.T) {
-	s := NewSession(nil, SessionConfig{})
-	s.Close()
-	err := s.WaitReady(5 * time.Second)
-	assert.Equal(t, ErrSessionClosed, err)
-}
-
-func TestSessionWaitReadyBecomesReady(t *testing.T) {
-	connector, _ := newTestConnector()
-	s := NewSession(connector, testSessionConfig())
-
-	s.conn.enable()
-	go s.Serve()
-	defer s.Close()
-
-	err := s.WaitReady(5 * time.Second)
-	assert.Nil(t, err)
-	assert.NotNil(t, s.GetNode())
+	waitSessionReady(t, s)
 }
 
 // --- Serve ---
@@ -383,7 +358,7 @@ func TestSessionReconnect(t *testing.T) {
 	defer s.Close()
 
 	// 等待首次连接
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 	assert.Equal(t, int64(0), s.GetReconnectCount(), "no reconnect before first disconnect")
 
 	servers := getServers()
@@ -403,7 +378,7 @@ func TestSessionReconnect(t *testing.T) {
 
 	// 等待重连
 	time.Sleep(100 * time.Millisecond)
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 验证重连发生
 	servers = getServers()
@@ -459,7 +434,7 @@ func TestSessionWiresLoggerAndTrace(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 首个 Node：logger/trace 已接线
 	n1 := s.GetNode()
@@ -480,7 +455,7 @@ func TestSessionWiresLoggerAndTrace(t *testing.T) {
 	// 断线重连后：重建的 Node 同样完成接线
 	servers[0].Close()
 	time.Sleep(100 * time.Millisecond)
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	n2 := s.GetNode()
 	assert.NotNil(t, n2)
@@ -510,7 +485,7 @@ func TestSessionCloseWithActiveNode(t *testing.T) {
 	s.conn.enable()
 	go func() { done <- s.Serve() }()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 	assert.NotNil(t, s.GetNode())
 
 	s.Close()
@@ -545,7 +520,7 @@ func TestSessionListenerAccept(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	servers := getServers()
 	st, err := servers[0].DialIP(1, 80)
@@ -640,7 +615,7 @@ func TestSessionListenerCloseWithActiveNode(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 关闭 SessionListener 应同时关闭底层 node.Listener
 	sl.Close()
@@ -670,7 +645,7 @@ func TestSessionListenWhileRunningNodeListenFails(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 先在底层 Node 上占用 port 80
 	s.conn.mu.RLock()
@@ -820,7 +795,7 @@ func TestSessionStateConnectingToOnline(t *testing.T) {
 	s.conn.enable()
 	go s.Serve()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 	assert.Equal(t, SessionOnline, s.GetState())
 	assert.Equal(t, "", s.GetLastErr())
 
@@ -851,7 +826,7 @@ func TestSessionStateOnlineToConnectingOnDisconnect(t *testing.T) {
 	go s.Serve()
 	defer s.Close()
 
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 关闭 server 端触发断线
 	servers := getServers()
@@ -859,7 +834,7 @@ func TestSessionStateOnlineToConnectingOnDisconnect(t *testing.T) {
 
 	// 等待重连成功
 	time.Sleep(100 * time.Millisecond)
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	mu.Lock()
 	// 应至少有 5 次状态转换: ready→idle, idle→connecting, connecting→online, online→connecting, connecting→online
@@ -925,7 +900,7 @@ func TestSessionLastErrClearedOnOnline(t *testing.T) {
 	defer s.Close()
 
 	// 等待重连成功
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 	assert.Equal(t, SessionOnline, s.GetState())
 	assert.Equal(t, "", s.GetLastErr())
 }
@@ -1058,6 +1033,24 @@ func writePresenceNotifyLink(t *testing.T, sw *link.Link, distIP uint16, ev pack
 	}
 }
 
+// waitSessionReady 阻塞到 Session 完成一次连接（Online 且已安装 Node）。
+// 它替代已删除的 Session.WaitReady，仅用于测试同步。
+func waitSessionReady(t *testing.T, s *Session) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.GetState() == SessionOnline && s.GetNode() != nil {
+			return
+		}
+		select {
+		case <-s.conn.done:
+			t.Fatal("session closed while waiting for ready")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	t.Fatalf("session did not become ready: state=%v lastErr=%q", s.GetState(), s.GetLastErr())
+}
+
 func waitSessionView(t *testing.T, s *Session, domain string, version uint64) packet.PresenceState {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -1163,7 +1156,7 @@ func TestSessionWatchAndNotify(t *testing.T) {
 	s.conn.enable()
 	go s.Serve()
 	defer s.Close()
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	sw := recvSwitcher(t, swCh)
 	defer sw.Close()
@@ -1220,7 +1213,7 @@ func TestSessionPresenceAutoResubscribe(t *testing.T) {
 	s.conn.enable()
 	go s.Serve()
 	defer s.Close()
-	assert.Nil(t, s.WaitReady(5*time.Second))
+	waitSessionReady(t, s)
 
 	// 首个连接：Watch 快照 v1 online
 	sw1 := recvSwitcher(t, swCh)
