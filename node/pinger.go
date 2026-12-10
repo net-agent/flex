@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"sync/atomic"
@@ -32,8 +33,15 @@ func (p *Pinger) SetIgnorePing(val bool) { p.ignorePing = val }
 
 // PingDomain 对指定的节点进行连通性测试并返回RTT。domain为空时，返回到中转节点的RTT
 func (p *Pinger) PingDomain(domain string, timeout time.Duration) (time.Duration, error) {
+	return p.pingDomainContext(context.Background(), domain, timeout)
+}
+
+// pingDomainContext 是 PingDomain 的 ctx 版本：ctx 约束等待应答的过程，
+// 取消时立即返回 ctx.Err()，不再等待 timeout 到期。
+func (p *Pinger) pingDomainContext(ctx context.Context, domain string, timeout time.Duration) (time.Duration, error) {
 	start := time.Now()
 	_, err := controlRoundTrip(p.host, p.portm, &p.pending, controlRequest{
+		ctx:     ctx,
 		cmd:     wire.CmdPingDomain,
 		dst:     wire.SwitcherAddr,
 		payload: []byte(domain),
@@ -43,7 +51,10 @@ func (p *Pinger) PingDomain(domain string, timeout time.Duration) (time.Duration
 		module:     modulePinger,
 		op:         "ping",
 		timeoutErr: ErrPingDomainTimeout,
-		onFailure: func(callStage) {
+		onFailure: func(stage callStage) {
+			if stage == callCanceled || stage == callAborted {
+				return
+			}
 			atomic.AddInt64(&p.host.failures.PingFailed, 1)
 		},
 	})

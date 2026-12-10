@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -424,7 +425,7 @@ func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
 	_, err = d1.pending.Register(1)
 	require.NoError(t, err)
 
-	_, err = d1.dialPayload(wire.Addr{IP: 0}, nil, "")
+	_, err = d1.dialPayload(context.Background(), wire.Addr{IP: 0}, nil, "")
 	assert.Equal(t, pending.ErrAlreadyRegistered, err)
 
 	// Exhaust the pool: allocation must fail before sending.
@@ -433,7 +434,7 @@ func TestDialPayloadPendingAlreadyRegistered(t *testing.T) {
 			break
 		}
 	}
-	_, err = d1.dialPayload(wire.Addr{IP: 0}, nil, "")
+	_, err = d1.dialPayload(context.Background(), wire.Addr{IP: 0}, nil, "")
 	assert.ErrorIs(t, err, idpool.ErrPoolExhausted)
 }
 
@@ -452,11 +453,11 @@ func TestDialPayloadTimeoutAndWriteFailed(t *testing.T) {
 
 	// dst IP 0 routes locally; no dispatcher is running, so the request is
 	// dropped and the dial waits until its timeout.
-	_, err = d1.dialPayload(wire.Addr{IP: 0}, nil, "")
+	_, err = d1.dialPayload(context.Background(), wire.Addr{IP: 0}, nil, "")
 	assert.ErrorIs(t, err, ErrWaitResponseTimeout)
 
 	// dst IP 1 goes through the link; the pipe peer never reads, so the write
 	// times out.
-	_, err = d1.dialPayload(wire.Addr{IP: 1}, nil, "")
+	_, err = d1.dialPayload(context.Background(), wire.Addr{IP: 1}, nil, "")
 	assert.ErrorIs(t, err, ErrWriteDialPbufFailed)
 }

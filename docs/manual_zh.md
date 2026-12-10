@@ -278,6 +278,37 @@ err = n.Unwatch(3*time.Second, "agent-1")
 
 一旦成功连接过，语义转为 fail-fast：重连期间调用 `Dial`/`Watch`/`PingDomain` 会立即返回 `ErrSessionDisconnected`，需要等待重连完成时可配合状态回调（`OnStateChange`）或 `GetState` 自行组合，并按退避节奏重试而不是紧密循环。
 
+### Session：可取消的 Dial / PingDomain
+
+需要"等到连接恢复再执行"或精细控制超时的调用方，使用 `DialContext` / `PingDomainContext`：
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+// 冷启动/重连期间阻塞等待可用连接，恢复后立即建流。
+// ctx 同时约束等待与 OpenStream 应答等待。
+st, err := sess.DialContext(ctx, "agent-a:80")
+switch {
+case err == nil:
+    // ...
+case errors.Is(err, node.ErrSessionClosed):
+    // Session 已永久关闭
+case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+    // 在预算内没有等到可用连接
+default:
+    // 对端拒绝、端口耗尽等业务错误：不会重试，原样返回
+}
+
+// 健康探测同理
+rtt, err := sess.PingDomainContext(ctx, "agent-a", time.Second)
+```
+
+- 底层 Node 在调用过程中断开时，会自动等待下一次重连后重试；只对"连接已断开"重试，对端拒绝/协议超时原样返回。
+- 冷启动等待不受 `SetConnectTimeout` 限制（该设置只作用于 `Dial`/`Watch`/`PingDomain` 等非 ctx 接口）；Session 关闭返回 `ErrSessionClosed`，ctx 先结束返回 `ctx.Err()`。
+- `PingDomainContext` 的 `timeout` 仍是单次协议往返上限，与 ctx 谁先到期以谁为准。
+- 与 `Dial` 一样，首次调用会触发懒连接；`DialContext` 重试的是"建流尚未成功"的请求，不保证对端不会收到重复 OpenStream。
+
 ### Session：状态订阅（跨重连）
 
 `Session` 暴露与 Node 一致的 presence API（`Watch` / `Unwatch` / `SetPresenceHandler` / `GetPresence` / `ListPresence`），并消除了重连带来的订阅中断：

@@ -103,6 +103,7 @@
 
 | 日期 | 变更 | 分类 | 理由 / 约束 |
 | --- | --- | --- | --- |
+| 2026-12-10 | 新增 `Session.DialContext` / `Session.PingDomainContext` | **Y** | 纯新增：`Dial`/`PingDomain` 的签名、fail-fast 语义和错误面均不变；新接口复用同一份 ctx 化执行路径，仅在 Node 断开时等待重连重试。已写入 manual 与 README，属于承诺面新增 |
 | 2026-12-08 | 删除 `wire.Registry` 子系统 | **Z** | 附带面：库内生产代码零引用，用户文档无引用，仅出现在贡献者文档与自身测试中。发布说明必须列出 "removed unused exports: wire.Registry"；若发现下游真实使用，停止发布并重新评估（恢复或按 X 处理） |
 | 2026-12-08 | 删除 `Session.WaitReady`、`Session/Server.SetEnableFairConn` | **Y** | 用户文档中出现过，属于承诺面；两者都属于源码级删除：`WaitReady` 的替代是 `GetState`/`OnStateChange`，`SetEnableFairConn` 本身是 no-op。不改变运行时行为，不涉及 wire；changelog 必须给出迁移片段。与 Z 变更一起发布时整体按 Y |
 
@@ -145,6 +146,7 @@
 | `wire.Registry` 删除 | Z |
 | `packet.DNSIP/VERSION/...`、`node.ErrLocalPortUsed/...`、`switcher.ServerError` 等零引用导出删除 | Z |
 | `Session.WaitReady`、`SetEnableFairConn` 删除 | Y |
+| `Session.DialContext`、`Session.PingDomainContext` 新增 | Y |
 
 结论：
 

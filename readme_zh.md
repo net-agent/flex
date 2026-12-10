@@ -131,6 +131,11 @@ go sess.Serve()
 ln, err := sess.Listen(80)
 ```
 
+需要等待重连或精细控制超时，可用 `sess.DialContext(ctx, addr)` /
+`sess.PingDomainContext(ctx, domain, timeout)`：它们在冷启动/重连期间阻塞等待，
+只对底层连接断开重试；对端拒绝、协议超时等业务错误原样返回，Session 关闭返回
+`ErrSessionClosed`。
+
 ## 示例
 
 | 示例 | 说明 |

@@ -175,6 +175,24 @@ func (s *Session) Dial(addr string) (*stream.Stream, error) {
 	return n.Dial(addr)
 }
 
+// DialContext 是 Dial 的可取消版本，供需要等待重连或精细控制超时的调用方使用。
+// 与 Dial 的语义差异：
+//   - 冷启动与重连期间都会等待连接可用，不再 fail-fast；等待上限由 ctx 决定
+//     （SetConnectTimeout 只作用于 Dial）；
+//   - 若建流过程中底层 Node 断开，会等待下一次重连后重试；
+//   - ctx 同时约束等待连接与 OpenStream 应答等待；
+//   - 对端拒绝、端口耗尽、地址非法等业务错误不重试，原样返回。
+//
+// Session 关闭返回 ErrSessionClosed，ctx 先结束返回 ctx.Err()。
+func (s *Session) DialContext(ctx context.Context, addr string) (*stream.Stream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return callOnNode(s.conn, ctx, func(n *Node) (*stream.Stream, error) {
+		return n.dialContext(ctx, addr)
+	})
+}
+
 // PingDomain 对指定节点进行连通性测试并返回 RTT。domain 为空时返回到中转节点的 RTT。
 // 首次调用会触发 Serve 开始连接；冷启动等待与 fail-fast 语义同 Dial。
 func (s *Session) PingDomain(domain string, timeout time.Duration) (time.Duration, error) {
@@ -183,6 +201,18 @@ func (s *Session) PingDomain(domain string, timeout time.Duration) (time.Duratio
 		return 0, err
 	}
 	return n.PingDomain(domain, timeout)
+}
+
+// PingDomainContext 是 PingDomain 的可取消版本：断线期间等待重连后重试，
+// timeout 是单次协议往返的上限，与 ctx 谁先到期以谁为准。
+// Session 关闭返回 ErrSessionClosed，ctx 先结束返回 ctx.Err()。
+func (s *Session) PingDomainContext(ctx context.Context, domain string, timeout time.Duration) (time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return callOnNode(s.conn, ctx, func(n *Node) (time.Duration, error) {
+		return n.pingDomainContext(ctx, domain, timeout)
+	})
 }
 
 // GetNode 返回当前活跃的 Node，可能为 nil。

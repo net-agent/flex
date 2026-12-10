@@ -100,12 +100,16 @@ K_boot  = Argon2id(PSK, salt, 64MB, 3, 4) 或 HKDF(PSK)
   - control：`OpenStream` → ListenHub；`Ping/AckPing` → Pinger；`Subscribe/Notify` → Watcher。
   - 所有权：data lane 的 handler 消费并释放 frame；control lane 的 handler 不得保留或释放，由 dispatcher 统一释放。
 - `dial`/`ping`/`watch` 共用 `controlcall.go` 的请求/应答骨架：分配本地端口 → 注册 pending →
-  发送控制帧 → 等待应答/超时/拒绝 → 释放端口（dial 成功后端口所有权转给 stream）。
+  发送控制帧 → 等待应答/超时/拒绝/ctx 取消 → 释放端口（dial 成功后端口所有权转给 stream）；
+  Node 关闭时会 drain pending，让在途请求立即返回而不是挂到各自超时。
 - `Stream` 用 `stream.Endpoint` 发送 data/ack/close；接收队列持有 `*wire.Frame`，大包零拷贝、小包合并。
-- `Session` 是 Node 之上的重连层，拆为三个单元：
-  - `connManager`：退避循环/当前 Node/冷启动门控/链路配置/状态迁移；`mu` 同时保护 `node`/`firstReady`/`listeners`，
-    保证 Node 安装与关闭、监听重放与注册互斥；单次尝试由内部的 `connAttempt` 承载
-    （连接 → 握手 → 建 Node → 交给 connManager 安装并运行）；
+- `Session` 是 Node 之上的重连层，拆为四个单元：
+  - `connManager`：退避循环/当前 Node/冷启动门控/链路配置/状态迁移；`mu` 同时保护
+    `node`/`nodeChanged`/`firstReady`/`listeners`，保证 Node 安装与关闭、监听重放与注册互斥；
+    `nodeChanged` 在每次 Node 安装/清空时 close 并替换，是所有等待者的唯一唤醒源；
+    单次尝试由内部的 `connAttempt` 承载（连接 → 握手 → 建 Node → 交给 connManager 安装并运行）；
+  - `session_call.go`：`callOnNode` 是 `DialContext`/`PingDomainContext` 共用的执行/重试内核，
+    只在 Node 已消亡时等待下一代连接重试；`waitNode` 保留冷启动超时 + 在线后 fail-fast 的旧语义；
   - `listenerSet`：跨重连存活的端口监听意图与 bridge（方法在 `connManager.mu` 下调用）；
   - `presenceState`：跨重连存活的订阅意图、本地视图与 epoch reconcile。
   详见 [node 审阅地图](node_review_map_zh.md)。

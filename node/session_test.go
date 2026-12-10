@@ -56,6 +56,13 @@ func testSessionConfig() SessionConfig {
 // server 端在 goroutine 中完成握手并创建 Node。
 // getServers 会等待所有 pending 的 server 创建完成后返回。
 func newTestConnector() (connector func() (packet.Conn, error), getServers func() []*Node) {
+	return newTestConnectorWithServerHook(nil)
+}
+
+// newTestConnectorWithServerHook 与 newTestConnector 相同，但在每个 server Node
+// 开始 Serve 之前调用 hook。用于预注册监听端口，避免重连后的 Dial 与
+// Listen 之间出现竞态。
+func newTestConnectorWithServerHook(hook func(*Node)) (connector func() (packet.Conn, error), getServers func() []*Node) {
 	var mu sync.Mutex
 	var servers []*Node
 	var wg sync.WaitGroup
@@ -80,6 +87,9 @@ func newTestConnector() (connector func() (packet.Conn, error), getServers func(
 			server := NewFromLink(lnk)
 			server.SetIP(2)
 			server.SetDomain(hs.Domain)
+			if hook != nil {
+				hook(server)
+			}
 			go server.Serve()
 
 			mu.Lock()
@@ -106,6 +116,7 @@ func TestNewSession(t *testing.T) {
 	assert.NotNil(t, s)
 	assert.Nil(t, s.conn.node)
 	assert.NotNil(t, s.conn.listeners)
+	assert.NotNil(t, s.conn.nodeChanged)
 	assert.NotNil(t, s.conn.done)
 	assert.NotNil(t, s.pres)
 }

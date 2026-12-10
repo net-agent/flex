@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -50,39 +51,54 @@ func (d *Dialer) SetDialTimeout(timeout time.Duration) { d.timeout = timeout }
 
 // Dial 通过 address 信息创建新的连接
 func (d *Dialer) Dial(addr string) (*stream.Stream, error) {
+	return d.dialContext(context.Background(), addr)
+}
+
+// dialContext 是 Dial 的 ctx 版本：ctx 同时约束 OpenStream 应答等待，
+// 取消后本地端口会被释放，迟到的 ACK 由 dialer 的 caller-gone 路径回收。
+func (d *Dialer) dialContext(ctx context.Context, addr string) (*stream.Stream, error) {
 	isDomain, domain, ip, port, err := parseAddress(addr)
 	if err != nil {
 		return nil, err
 	}
 	if isDomain {
-		return d.DialDomain(domain, port)
+		return d.dialDomainContext(ctx, domain, port)
 	}
-	return d.DialIP(ip, port)
+	return d.dialIPContext(ctx, ip, port)
 }
 
 // DialDomain 通过 domain 信息进行 dial
 func (d *Dialer) DialDomain(domain string, port uint16) (*stream.Stream, error) {
+	return d.dialDomainContext(context.Background(), domain, port)
+}
+
+func (d *Dialer) dialDomainContext(ctx context.Context, domain string, port uint16) (*stream.Stream, error) {
 	if domain == d.host.GetDomain() || domain == "local" || domain == "localhost" {
-		return d.DialIP(d.host.GetIP(), port)
+		return d.dialIPContext(ctx, d.host.GetIP(), port)
 	}
 
 	req := packet.OpenStreamRequest{Domain: domain, WindowSize: uint32(d.host.effectiveWindowSize())}
-	return d.dialPayload(wire.Addr{IP: wire.MaxIP, Port: port}, req.Encode(), domain)
+	return d.dialPayload(ctx, wire.Addr{IP: wire.MaxIP, Port: port}, req.Encode(), domain)
 }
 
 // DialIP 通过 IP 信息进行 dial
 func (d *Dialer) DialIP(ip, port uint16) (*stream.Stream, error) {
+	return d.dialIPContext(context.Background(), ip, port)
+}
+
+func (d *Dialer) dialIPContext(ctx context.Context, ip, port uint16) (*stream.Stream, error) {
 	req := packet.OpenStreamRequest{WindowSize: uint32(d.host.effectiveWindowSize())}
 	remoteDomain := fmt.Sprintf("%v", ip)
 	if ip == d.host.ip {
 		remoteDomain = d.host.GetDomain()
 	}
-	return d.dialPayload(wire.Addr{IP: ip, Port: port}, req.Encode(), remoteDomain)
+	return d.dialPayload(ctx, wire.Addr{IP: ip, Port: port}, req.Encode(), remoteDomain)
 }
 
 // dialPayload allocates a local port and sends the OpenStream control frame.
-func (d *Dialer) dialPayload(dst wire.Addr, payload []byte, remoteDomain string) (*stream.Stream, error) {
+func (d *Dialer) dialPayload(ctx context.Context, dst wire.Addr, payload []byte, remoteDomain string) (*stream.Stream, error) {
 	s, err := controlRoundTrip(d.host, d.portm, &d.pending, controlRequest{
+		ctx:     ctx,
 		cmd:     wire.CmdOpenStream,
 		dst:     dst,
 		payload: payload,
@@ -116,6 +132,12 @@ func (d *Dialer) logDialFailure(dst wire.Addr, remoteDomain string, err error) {
 		reason = "write_failed"
 	case errors.Is(err, ErrSidIsAttached):
 		reason = "sid_in_use"
+	case errors.Is(err, context.Canceled):
+		reason = "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "timeout"
+	case errors.Is(err, errNodeClosed):
+		reason = "node_closed"
 	}
 	d.host.logAt(slog.LevelDebug, logging.ScopeControl, moduleDialer, evDialFailed, "dial failed",
 		"reason", reason,

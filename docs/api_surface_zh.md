@@ -44,7 +44,7 @@
 
 | 包 | 代表符号 | 依据 |
 | --- | --- | --- |
-| `node` | `Node`、`Session`、`SessionConfig`、`ConnectFunc`、`ConnectContextFunc`、`Trace`、`SchedulerConfig`、`SessionState`；文档化的错误哨兵；`Snapshot`/`Rates`/`PoolStats`/`PendingStats`/`HeartbeatStats`/`FailureStats`；`GetInfo/GetListeners/GetStreamStates/GetClosedStates/Inspect`；`SessionListener`（以 `net.Listener` 返回） | README、manual 的快速开始、Session、观测章节 |
+| `node` | `Node`、`Session`、`SessionConfig`、`ConnectFunc`、`ConnectContextFunc`、`Trace`、`SchedulerConfig`、`SessionState`；`Session` 的 `Dial`/`DialContext`/`PingDomain`/`PingDomainContext`；文档化的错误哨兵；`Snapshot`/`Rates`/`PoolStats`/`PendingStats`/`HeartbeatStats`/`FailureStats`；`GetInfo/GetListeners/GetStreamStates/GetClosedStates/Inspect`；`SessionListener`（以 `net.Listener` 返回） | README、manual 的快速开始、Session、观测章节 |
 | `switcher` | `Server`（`NewServer/Serve/ServeConn/Close/SetLimits/SetSchedulerConfig/SetLogLevel/LogLevel/GetStats/GetClients/OnContextStart/OnContextStop`）、`ClientInfo`、`ClientStats`、`StatsResponse`、`Limits`、`LogConfig`、`SchedulerConfig`/`SchedulerPolicy`、`Context`（仅因回调参数而属于承诺面） | README、manual 的 Switcher/观测/限流章节 |
 | `stream` | `Stream`（`net.Conn` 及文档化方法）、`State`、`Direction` | README 的 `Trace`、`net.Conn` 说明 |
 | `packet` | `Conn`、`NewWithConn` | README/manual 的 connector 边界 |

@@ -135,6 +135,11 @@ go sess.Serve()
 ln, err := sess.Listen(80)
 ```
 
+Use `sess.DialContext(ctx, addr)` / `sess.PingDomainContext(ctx, domain, timeout)`
+to wait through cold start and reconnects. They retry only when the underlying
+connection is gone; peer rejections and protocol timeouts are returned unchanged,
+and a closed session returns `ErrSessionClosed`.
+
 ## Examples
 
 | Example | Description |

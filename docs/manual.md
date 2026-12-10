@@ -285,6 +285,37 @@ err = n.Unwatch(3*time.Second, "agent-1")
 
 Once the session has been online, the semantics switch to fail-fast: while reconnecting, `Dial`/`Watch`/`PingDomain` return `ErrSessionDisconnected` immediately; use the state-change callback (`OnStateChange`) or `GetState` to wait out a reconnect, and back off instead of retrying tightly.
 
+### Session: Cancellable Dial / PingDomain
+
+Callers that need to wait for recovery or control the deadline precisely should use `DialContext` / `PingDomainContext`:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+// Blocks through cold start / reconnect and dials as soon as a connection is
+// available. ctx also bounds the OpenStream ack wait.
+st, err := sess.DialContext(ctx, "agent-a:80")
+switch {
+case err == nil:
+    // ...
+case errors.Is(err, node.ErrSessionClosed):
+    // the Session was closed permanently
+case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+    // no usable connection within the budget
+default:
+    // peer rejection, port exhaustion, ...: never retried
+}
+
+// Health probes work the same way
+rtt, err := sess.PingDomainContext(ctx, "agent-a", time.Second)
+```
+
+- If the underlying Node dies during the call, the operation waits for the next reconnect and retries. Only "connection is gone" is retried; peer rejections and protocol timeouts are returned unchanged.
+- The cold-start wait ignores `SetConnectTimeout` (that setting only applies to the non-ctx `Dial`/`Watch`/`PingDomain`); a closed Session returns `ErrSessionClosed` and ctx expiry returns `ctx.Err()`.
+- `PingDomainContext`'s `timeout` remains the per-round-trip protocol limit; whichever of ctx and timeout expires first wins.
+- Like `Dial`, the first call triggers the lazy connect. `DialContext` only retries while stream creation has not succeeded; a duplicate remote OpenStream is not ruled out.
+
 ### Session: Presence Across Reconnects
 
 `Session` exposes the same presence API as `Node` (`Watch` / `Unwatch` / `SetPresenceHandler` / `GetPresence` / `ListPresence`) and removes the subscription gap caused by reconnects:
